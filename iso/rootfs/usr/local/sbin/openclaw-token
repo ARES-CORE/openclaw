@@ -1,0 +1,4 @@
+#!/bin/sh
+# Print the Gateway token (root only).
+set -eu
+exec runuser -u openclaw -- env OPENCLAW_STATE_DIR=/var/lib/openclaw OPENCLAW_CONFIG_PATH=/etc/openclaw/openclaw.json /usr/local/bin/openclaw gateway token

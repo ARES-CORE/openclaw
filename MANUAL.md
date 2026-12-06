@@ -127,3 +127,87 @@ git checkout -b original <commit-anterior-a-la-reescritura>
 
 Para recuperar un archivo concreto: `git checkout <commit-anterior> -- ruta/al/archivo`.
 Para quitar el estado local: borrar `~/.openclaw` (o el `OPENCLAW_STATE_DIR` usado).
+
+## 12. ISO de OpenClaw (rama `ares/openclaw-iso`)
+
+Esta rama parte del lienzo y le añade un sistema operativo arrancable. El lienzo (`ares/optimistic-edison-1g640n`)
+queda sin el ISO para reutilizarlo en otros proyectos.
+
+### Base elegida
+
+Ubuntu 24.04 LTS (`noble`): soporte hasta 2029, kernel 6.8 con módulos extra para hardware real, `casper` para el
+arranque live. El binario de OpenClaw es estático (musl), así que no depende de la libc de la distribución:
+cambiar de base (Debian `live-boot`, Alpine) solo toca `iso/build.sh`. En el entorno donde se construyó, solo el
+archivo de Ubuntu era accesible por red.
+
+### Componentes
+
+| Componente | Dónde | Cómo |
+| --- | --- | --- |
+| Sistema de archivos de la imagen | todo el ISO | ISO9660 con Rock Ridge (`-r`, permisos Unix) y Joliet (`-J -joliet-long`), etiqueta `OPENCLAW` |
+| Cargador de arranque | `/boot/grub`, imagen EFI y El Torito | `grub-mkrescue`: híbrido BIOS + UEFI, sirve en USB (`dd`), CD/DVD y máquinas virtuales |
+| Kernel e initramfs | `/casper/vmlinuz`, `/casper/initrd` | kernel genérico de Ubuntu; initramfs con los scripts de `casper` |
+| Raíz comprimida (live) | `/casper/filesystem.squashfs` | SquashFS zstd; `casper` la monta con overlay en RAM, sin tocar el disco |
+| Instalador y paquetes | `openclaw-install`, `/repo` | instalador de terminal que copia la raíz a disco (GPT, BIOS + UEFI); repositorio apt local con los paquetes usados |
+
+Además: `/casper/filesystem.manifest` (paquetes y versiones), `/sha256sums.txt` (integridad del medio) y fechas
+fijadas con `SOURCE_DATE_EPOCH` (fecha del último commit) para builds reproducibles.
+
+### Qué trae el sistema
+
+- `openclaw-gateway.service` (systemd): usuario de sistema `openclaw`, estado en `/var/lib/openclaw` (700),
+  `UMask=0077`, sistema de archivos protegido, reinicio automático. Escucha en `0.0.0.0:18789` con token.
+- Red por DHCP en cualquier interfaz cableada (`systemd-networkd`), DNS con `systemd-resolved`.
+- Consola en pantalla y en serie (`ttyS0`, 115200).
+- Usuario live `claw` con sudo; `root` bloqueado.
+- `sudo openclaw-token`: muestra el token del Gateway.
+- `sudo openclaw-setkey [VARIABLE]`: guarda una clave de proveedor en `/var/lib/openclaw/.env` (600) sin mostrarla
+  ni pasarla por argumentos, y reinicia el servicio.
+- `sudo openclaw-install /dev/sdX`: borra el disco tras confirmar escribiendo su nombre, crea particiones BIOS,
+  EFI y raíz ext4, copia el sistema, quita `casper`, instala GRUB para BIOS y UEFI y crea un administrador con
+  contraseña.
+
+### Construir
+
+```bash
+sudo apt-get install debootstrap squashfs-tools grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dpkg-dev musl-tools
+cargo build --release --locked --target x86_64-unknown-linux-musl
+sudo iso/build.sh                     # resultado: build/openclaw-<versión>-amd64.iso y su .sha256
+sudo WITH_FIRMWARE=1 iso/build.sh     # añade linux-firmware (wifi, GPU); el ISO crece unos 500 MB
+```
+
+Variables: `SUITE`, `MIRROR`, `SECURITY_MIRROR`, `WORK`, `OUT`, `OPENCLAW_BIN`, `SOURCE_DATE_EPOCH`.
+
+### Probar
+
+```bash
+sudo apt-get install qemu-system-x86 ovmf
+iso/test-boot.sh build/openclaw-0.1.0-amd64.iso bios
+iso/test-boot.sh build/openclaw-0.1.0-amd64.iso uefi
+```
+
+Arranca el ISO sin pantalla, espera el `login:` en la consola serie y consulta `/health` del Gateway por un
+puerto reenviado (`127.0.0.1:28789`). Sale con código distinto de 0 si algo falla.
+
+Instalador de punta a punta (instala en un disco virtual por la consola serie y luego arranca ese disco):
+
+```bash
+python3 iso/test-install.py build/openclaw-0.1.0-amd64.iso build/disk.img uefi   # o bios
+iso/test-boot.sh build/disk.img uefi                                               # o bios
+```
+
+Resultado verificado (QEMU TCG, sin KVM): ISO en BIOS y UEFI llega al login en ~70 s y `/health` responde
+`{"ok":true,"protocol":4}`; `openclaw-install` termina con 0 desde el live BIOS y UEFI, y el disco instalado arranca
+en BIOS y UEFI con el Gateway activo. Estructura comprobada con `xorriso -indev <iso> -toc` (`Rock_Ridge Joliet`)
+y `-report_el_torito plain` (imágenes BIOS y UEFI, MBR/GPT híbrido).
+
+### Grabar en USB
+
+```bash
+sudo dd if=build/openclaw-0.1.0-amd64.iso of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+### Reversa
+
+El ISO no cambia nada del equipo hasta ejecutar `openclaw-install`. Para deshacer una instalación, reinstalar el
+disco con otro sistema. Para descartar la rama: `git branch -D ares/openclaw-iso` (y en el remoto, borrar la rama).

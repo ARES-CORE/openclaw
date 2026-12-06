@@ -25,3 +25,34 @@
 - **Error:** clippy falló con `default_provider` obsoleto al cambiar a `ring` para simplificar la compilación estática.
 - **Causa raíz:** rustls marca `ring` obsoleto por no tener intercambio de claves post-cuántico; el problema real era la falta de `musl-gcc`.
 - **Regla:** mantener `aws-lc-rs` e instalar `musl-tools`; diagnosticar la herramienta que falta antes de cambiar dependencias.
+
+## 6. Elegir la base del ISO según lo que la red permite
+- **Error:** el mirror de Alpine y el de Debian devolvían 403 desde el proxy de salida del entorno de construcción.
+- **Causa raíz:** el entorno solo permite el archivo de Ubuntu y registros de paquetes conocidos.
+- **Regla:** probar el acceso a cada mirror antes de elegir la base; dejar la distribución como parámetro del build
+  (`SUITE`, `MIRROR`) para cambiarla sin reescribir.
+
+## 7. `env -i` en el chroot borra el proxy
+- **Error potencial:** `apt-get` dentro del chroot no descargaría nada detrás de un proxy.
+- **Causa raíz:** limpiar el entorno con `env -i` quita `http_proxy`/`https_proxy`.
+- **Regla:** en el helper del chroot conservar solo las variables de proxy y nada más.
+
+## 8. `mksquashfs` y `SOURCE_DATE_EPOCH`
+- **Error:** `FATAL ERROR: SOURCE_DATE_EPOCH and command line options can't be used at the same time`.
+- **Causa raíz:** con `SOURCE_DATE_EPOCH` exportada, mksquashfs ya fija las fechas y rechaza `-mkfs-time`/`-all-time`.
+- **Regla:** para builds reproducibles exportar solo `SOURCE_DATE_EPOCH`; no duplicar la fecha con opciones.
+  El kernel se copia con `install -m 0644` (en `/boot` viene en 0600) y el rootfs lleva `zstd` para que el
+  initramfs no caiga a gzip.
+
+## 9. Argumentos extra de `grub-mkrescue`
+- **Error:** `xorriso : FAILURE : Not a known command: '-joliet-long'`.
+- **Causa raíz:** grub-mkrescue pasa sus argumentos extra a `xorriso -as mkisofs`; tras un `--` xorriso
+  vuelve a su modo nativo y ya no entiende opciones de mkisofs.
+- **Regla:** poner `-V -r -J -joliet-long` sin `--` y verificar con
+  `xorriso -indev <iso> -toc` (debe decir `ISO offers: Rock_Ridge Joliet`) y `-report_el_torito plain`.
+
+## 10. Etiqueta FAT de la partición EFI
+- **Error:** `mkfs.vfat: Label can be no longer than 11 characters` al instalar a disco (`OPENCLAW-ESP`).
+- **Causa raíz:** las etiquetas de volumen FAT admiten como máximo 11 caracteres.
+- **Regla:** usar `OPENCLAWESP`; probar el instalador de punta a punta en QEMU contra un disco virtual,
+  no solo con `bash -n`.

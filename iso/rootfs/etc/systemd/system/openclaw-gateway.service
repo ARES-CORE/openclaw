@@ -1,0 +1,30 @@
+[Unit]
+Description=OpenClaw Gateway
+Documentation=file:///usr/share/doc/openclaw/MANUAL.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=openclaw
+Group=openclaw
+Environment=OPENCLAW_STATE_DIR=/var/lib/openclaw
+Environment=OPENCLAW_CONFIG_PATH=/etc/openclaw/openclaw.json
+ExecStart=/usr/local/bin/openclaw gateway run
+Restart=on-failure
+RestartSec=3
+StateDirectory=openclaw
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

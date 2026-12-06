@@ -1,0 +1,21 @@
+#!/bin/sh
+# Store a provider API key in the private .env without echoing it or putting it in argv.
+set -eu
+umask 077
+var=${1:-ANTHROPIC_API_KEY}
+case "$var" in *[!A-Z0-9_]*|"") echo "nombre de variable inválido: $var" >&2; exit 2;; esac
+env_file=/var/lib/openclaw/.env
+printf 'Valor para %s (no se mostrará): ' "$var"
+stty -echo 2>/dev/null || true
+IFS= read -r value
+stty echo 2>/dev/null || true
+echo
+[ -n "$value" ] || { echo "vacío; nada cambió" >&2; exit 1; }
+tmp=$(mktemp /var/lib/openclaw/.env.XXXXXX)
+[ -f "$env_file" ] && grep -v "^${var}=" "$env_file" > "$tmp" || true
+printf '%s=%s\n' "$var" "$value" >> "$tmp"
+chown openclaw:openclaw "$tmp"
+chmod 600 "$tmp"
+mv "$tmp" "$env_file"
+systemctl restart openclaw-gateway
+echo "$var guardada en $env_file (600); gateway reiniciado"

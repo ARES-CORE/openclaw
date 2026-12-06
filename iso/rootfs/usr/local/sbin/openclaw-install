@@ -1,0 +1,84 @@
+#!/bin/bash
+# Install the running OpenClaw live system to a disk (BIOS and UEFI), offline, from the ISO's SquashFS.
+# Usage: sudo openclaw-install /dev/sdX
+set -euo pipefail
+umask 022
+
+die() { echo "error: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "ejecuta como root: sudo openclaw-install /dev/sdX"
+disk=${1:-}
+[ -n "$disk" ] || { lsblk -d -o NAME,SIZE,MODEL,TYPE | grep -v loop; die "indica el disco destino, p. ej. /dev/sda"; }
+[ -b "$disk" ] || die "$disk no es un dispositivo de bloque"
+squash=""
+for candidate in /cdrom/casper/filesystem.squashfs /run/live/medium/casper/filesystem.squashfs; do
+  [ -f "$candidate" ] && squash=$candidate && break
+done
+[ -n "$squash" ] || die "no encuentro filesystem.squashfs; arranca desde el ISO de OpenClaw"
+media_dev=$(findmnt -no SOURCE /cdrom 2>/dev/null || true)
+case "$media_dev" in "$disk"*) die "$disk es el medio de arranque";; esac
+
+echo "Se BORRARÁ todo en $disk:"
+lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "$disk"
+read -r -p "Escribe el nombre del disco ($disk) para confirmar: " answer
+[ "$answer" = "$disk" ] || die "cancelado"
+read -r -p "Usuario administrador: " admin
+[[ "$admin" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "nombre de usuario inválido"
+[ "$admin" != openclaw ] || die "el usuario openclaw está reservado para el servicio"
+read -r -s -p "Contraseña: " pass1; echo
+read -r -s -p "Repite la contraseña: " pass2; echo
+[ -n "$pass1" ] && [ "$pass1" = "$pass2" ] || die "las contraseñas no coinciden o están vacías"
+
+target=$(mktemp -d /run/openclaw-target.XXXXXX)
+cleanup() {
+  for m in boot/efi dev/pts dev proc sys run ""; do umount "$target/$m" 2>/dev/null || true; done
+  rmdir "$target" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+part() { case "$disk" in *[0-9]) echo "${disk}p$1";; *) echo "${disk}$1";; esac; }
+wipefs -a "$disk"
+sgdisk --zap-all "$disk"
+sgdisk -n1:1MiB:+1MiB -t1:EF02 -c1:bios \
+       -n2:0:+512MiB -t2:EF00 -c2:esp \
+       -n3:0:0 -t3:8300 -c3:openclaw-root "$disk"
+partprobe "$disk" 2>/dev/null || true
+udevadm settle
+mkfs.vfat -F32 -n OPENCLAWESP "$(part 2)"
+mkfs.ext4 -q -F -L openclaw-root "$(part 3)"
+
+mount "$(part 3)" "$target"
+echo "copiando el sistema..."
+unsquashfs -f -d "$target" "$squash" >/dev/null
+mkdir -p "$target/boot/efi"
+mount "$(part 2)" "$target/boot/efi"
+for m in dev dev/pts proc sys run; do mount --bind "/$m" "$target/$m"; done
+
+root_uuid=$(blkid -s UUID -o value "$(part 3)")
+esp_uuid=$(blkid -s UUID -o value "$(part 2)")
+cat > "$target/etc/fstab" <<FSTAB
+UUID=$root_uuid /         ext4 defaults,errors=remount-ro 0 1
+UUID=$esp_uuid  /boot/efi vfat umask=0077                 0 2
+FSTAB
+
+chroot "$target" /bin/bash -euo pipefail <<'CHROOT'
+export DEBIAN_FRONTEND=noninteractive
+dpkg --purge casper >/dev/null
+rm -f /etc/apt/sources.list.d/openclaw-media.sources
+update-initramfs -u -k all
+CHROOT
+chroot "$target" grub-install --target=i386-pc --recheck "$disk"
+chroot "$target" grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram
+install -d "$target/etc/default/grub.d"
+cat > "$target/etc/default/grub.d/openclaw.cfg" <<'GRUBCFG'
+GRUB_TIMEOUT=3
+GRUB_TIMEOUT_STYLE=menu
+GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200n8"
+GRUB_TERMINAL="console serial"
+GRUB_SERIAL_COMMAND="serial --unit=0 --speed=115200"
+GRUBCFG
+chroot "$target" update-grub
+chroot "$target" useradd -m -s /bin/bash -G sudo "$admin"
+printf '%s:%s\n' "$admin" "$pass1" | chroot "$target" chpasswd
+unset pass1 pass2
+sync
+echo "Instalado en $disk. Retira el medio y reinicia."
