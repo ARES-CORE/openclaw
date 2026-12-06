@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenClaw app %i (Docker Compose)
+Documentation=file:/usr/share/doc/openclaw/MANUAL.md
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/openclaw-apps/%i/.env
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/var/lib/openclaw-apps/%i
+ExecStart=/usr/bin/docker compose --env-file .env up --detach --build --wait --remove-orphans
+ExecStop=/usr/bin/docker compose --env-file .env down
+TimeoutStartSec=3600
+TimeoutStopSec=300
+
+[Install]
+WantedBy=multi-user.target

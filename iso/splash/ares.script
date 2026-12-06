@@ -1,0 +1,309 @@
+# ARES boot sequence for Plymouth (script module).
+#
+# Timeline, in seconds from the moment Plymouth shows the splash:
+#   0.0  cinema letterbox closes in, the background warms up from black
+#   0.2  a horizontal light beam opens from the centre of the screen
+#   0.8  the ARES logotype rises out of the beam, its glow breathing afterwards
+#   1.6  HUD rings fade in and turn in opposite directions; sparks start rising
+#   2.4  a light sweep crosses the logotype every few seconds
+# Progress, boot messages and password prompts come from Plymouth itself.
+
+FPS = 50;
+W = Window.GetWidth();
+H = Window.GetHeight();
+S = Math.Min(W / 1920, H / 1080);
+if (S <= 0) {
+  S = 1;
+}
+CX = Window.GetX() + W / 2;
+CY = Window.GetY() + H * 0.44;
+frame = 0;
+progress = 0;
+shown_progress = -1;
+
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+fun clamp(v, lo, hi) {
+  if (v < lo) {
+    return lo;
+  }
+  if (v > hi) {
+    return hi;
+  }
+  return v;
+}
+# 0 before a, 1 after b, smooth in between.
+fun ease(t, a, b) {
+  local.x = clamp((t - a) / (b - a), 0, 1);
+  return x * x * (3 - 2 * x);
+}
+fun scaled(name, factor) {
+  local.img = Image(name);
+  return img.Scale(Math.Int(img.GetWidth() * factor), Math.Int(img.GetHeight() * factor));
+}
+fun place(sprite, x, y, z) {
+  sprite.SetX(Math.Int(x));
+  sprite.SetY(Math.Int(y));
+  sprite.SetZ(z);
+}
+
+# --- background and letterbox ----------------------------------------------------------------
+bg = Sprite(Image("background.png").Scale(W, H));
+place(bg, Window.GetX(), Window.GetY(), -100);
+bg.SetOpacity(0);
+
+BAR = Math.Int(H * 0.09);
+bar_top = Sprite(Image("black.png").Scale(W, BAR));
+bar_bottom = Sprite(Image("black.png").Scale(W, BAR));
+line_top = Sprite(Image("line.png").Scale(W, Math.Max(1, Math.Int(2 * S))));
+line_bottom = Sprite(Image("line.png").Scale(W, Math.Max(1, Math.Int(2 * S))));
+bar_top.SetZ(50); bar_bottom.SetZ(50); line_top.SetZ(51); line_bottom.SetZ(51);
+bar_top.SetX(Window.GetX()); bar_bottom.SetX(Window.GetX());
+line_top.SetX(Window.GetX()); line_bottom.SetX(Window.GetX());
+
+hud_left_img = scaled("hud-left.png", S);
+hud_right_img = scaled("hud-right.png", S);
+hud_left = Sprite(hud_left_img);
+hud_right = Sprite(hud_right_img);
+place(hud_left, Window.GetX() + 40 * S, Window.GetY() + (BAR - hud_left_img.GetHeight()) / 2, 52);
+place(hud_right, Window.GetX() + W - 40 * S - hud_right_img.GetWidth(),
+      Window.GetY() + (BAR - hud_right_img.GetHeight()) / 2, 52);
+hud_left.SetOpacity(0);
+hud_right.SetOpacity(0);
+
+# --- beam, logotype, glow, sweep -------------------------------------------------------------
+beam_img = scaled("beam.png", S);
+beam = Sprite();
+beam.SetZ(5);
+
+logo_img = scaled("logo.png", S);
+logo = Sprite(logo_img);
+LOGO_X = CX - logo_img.GetWidth() / 2;
+LOGO_Y = CY - logo_img.GetHeight() / 2;
+place(logo, LOGO_X, LOGO_Y, 10);
+logo.SetOpacity(0);
+
+glow = Sprite(scaled("logo-glow.png", S));
+place(glow, LOGO_X, LOGO_Y, 9);
+glow.SetOpacity(0);
+
+sweep_img = scaled("glare.png", S);
+sweep = Sprite(sweep_img);
+sweep.SetZ(11);
+sweep.SetOpacity(0);
+
+tagline_img = scaled("tagline.png", S);
+tagline = Sprite(tagline_img);
+place(tagline, CX - tagline_img.GetWidth() / 2, LOGO_Y + logo_img.GetHeight() - 10 * S, 10);
+tagline.SetOpacity(0);
+
+# --- HUD rings -------------------------------------------------------------------------------
+ring_outer_img = scaled("ring-outer.png", S);
+ring_inner_img = scaled("ring-inner.png", S);
+ring_outer = Sprite(ring_outer_img);
+ring_inner = Sprite(ring_inner_img);
+ring_outer.SetZ(2);
+ring_inner.SetZ(3);
+ring_outer.SetOpacity(0);
+ring_inner.SetOpacity(0);
+
+fun put_ring(sprite, img, angle) {
+  local.r = img.Rotate(angle);
+  sprite.SetImage(r);
+  sprite.SetX(Math.Int(CX - r.GetWidth() / 2));
+  sprite.SetY(Math.Int(CY - r.GetHeight() / 2));
+}
+put_ring(ring_outer, ring_outer_img, 0);
+put_ring(ring_inner, ring_inner_img, 0);
+
+# --- sparks ----------------------------------------------------------------------------------
+spark_img = scaled("spark.png", Math.Max(S, 0.6));
+SPARKS = 46;
+fun spawn(i, anywhere) {
+  sparks[i].x = Window.GetX() + Math.Random() * W;
+  if (anywhere) {
+    sparks[i].y = Window.GetY() + BAR + Math.Random() * (H - 2 * BAR);
+  } else {
+    sparks[i].y = Window.GetY() + H - BAR;
+  }
+  sparks[i].speed = (0.4 + Math.Random() * 1.4) * S;
+  sparks[i].drift = (Math.Random() - 0.5) * 0.6 * S;
+  sparks[i].phase = Math.Random() * 6.28;
+  sparks[i].bright = 0.35 + Math.Random() * 0.65;
+}
+for (i = 0; i < SPARKS; i++) {
+  sparks[i].sprite = Sprite(spark_img);
+  sparks[i].sprite.SetZ(20);
+  sparks[i].sprite.SetOpacity(0);
+  spawn(i, 1);
+}
+
+# --- progress bar and status line ------------------------------------------------------------
+BAR_W = Math.Int(620 * S);
+BAR_H = Math.Max(2, Math.Int(4 * S));
+BAR_X = CX - BAR_W / 2;
+BAR_Y = Window.GetY() + H - BAR - 46 * S;
+track = Sprite(Image("bar-track.png").Scale(BAR_W, BAR_H));
+place(track, BAR_X, BAR_Y, 30);
+track.SetOpacity(0);
+fill_img = Image("bar-fill.png");
+fill = Sprite();
+place(fill, BAR_X, BAR_Y, 31);
+
+FONT = "DejaVu Sans Mono " + Math.Int(Math.Max(11, 14 * S));
+status = Sprite();
+status.SetZ(32);
+fun show_status(text) {
+  local.img = Image.Text(text, 0.77, 0.70, 0.67, 1, FONT);
+  status.SetImage(img);
+  status.SetX(Math.Int(CX - img.GetWidth() / 2));
+  status.SetY(Math.Int(BAR_Y + 16 * S));
+}
+show_status("INICIANDO");
+
+# --- frame -----------------------------------------------------------------------------------
+fun refresh() {
+  frame++;
+  local.t = frame / FPS;
+
+  # Letterbox slides in from the edges.
+  local.lb = ease(t, 0, 0.7);
+  bar_top.SetY(Math.Int(Window.GetY() - BAR + BAR * lb));
+  bar_bottom.SetY(Math.Int(Window.GetY() + H - BAR * lb));
+  line_top.SetY(Math.Int(Window.GetY() - BAR + BAR * lb));
+  line_bottom.SetY(Math.Int(Window.GetY() + H - BAR * lb));
+  hud_left.SetOpacity(ease(t, 0.9, 1.6));
+  hud_right.SetOpacity(ease(t, 1.1, 1.8));
+  bg.SetOpacity(ease(t, 0, 1.5));
+
+  # Light beam: opens from the centre, then fades as the logotype takes over.
+  if (t < 2.6) {
+    local.open = ease(t, 0.2, 1.0);
+    local.bw = Math.Max(2, Math.Int(beam_img.GetWidth() * open));
+    beam.SetImage(beam_img.Scale(bw, beam_img.GetHeight()));
+    beam.SetX(Math.Int(CX - bw / 2));
+    beam.SetY(Math.Int(CY - beam_img.GetHeight() / 2));
+    beam.SetOpacity(ease(t, 0.2, 0.5) * (1 - ease(t, 1.6, 2.6)));
+  } else if (t < 2.7) {
+    beam.SetOpacity(0);
+  }
+
+  # Logotype rises 24 px into place while it fades in; the glow then breathes.
+  local.rise = ease(t, 0.8, 2.0);
+  logo.SetY(Math.Int(LOGO_Y + 24 * S * (1 - rise)));
+  logo.SetOpacity(rise);
+  glow.SetY(Math.Int(LOGO_Y + 24 * S * (1 - rise)));
+  glow.SetOpacity(rise * (0.55 + 0.30 * Math.Sin(t * 2.2)));
+  tagline.SetOpacity(ease(t, 1.8, 2.6));
+
+  # Rings: rotated every second frame to keep the CPU free for the boot itself.
+  local.ro = ease(t, 1.6, 2.8);
+  ring_outer.SetOpacity(ro * 0.85);
+  ring_inner.SetOpacity(ro * 0.75);
+  if (ro > 0 && frame % 2 == 0) {
+    put_ring(ring_outer, ring_outer_img, t * 0.35);
+    put_ring(ring_inner, ring_inner_img, -t * 0.55);
+  }
+
+  # Sweep of light across the logotype every 4.5 s.
+  if (t > 2.4) {
+    local.cycle = Math.Int((t - 2.4) / 4.5);
+    local.p = (t - 2.4 - cycle * 4.5) / 1.4;
+    if (p <= 1) {
+      local.sw = sweep_img.GetWidth();
+      sweep.SetX(Math.Int(LOGO_X - sw + (logo_img.GetWidth() + sw) * p));
+      sweep.SetY(Math.Int(CY - sweep_img.GetHeight() / 2));
+      sweep.SetOpacity(0.75 * Math.Sin(p * 3.14159));
+    } else {
+      sweep.SetOpacity(0);
+    }
+  }
+
+  # Sparks rise and flicker like embers.
+  local.so = ease(t, 1.6, 3.0);
+  for (local.i = 0; i < SPARKS; i++) {
+    sparks[i].y -= sparks[i].speed;
+    sparks[i].x += sparks[i].drift + 0.3 * S * Math.Sin(t * 1.7 + sparks[i].phase);
+    if (sparks[i].y < Window.GetY() + BAR) {
+      spawn(i, 0);
+    }
+    sparks[i].sprite.SetX(Math.Int(sparks[i].x));
+    sparks[i].sprite.SetY(Math.Int(sparks[i].y));
+    sparks[i].sprite.SetOpacity(so * sparks[i].bright * (0.55 + 0.45 * Math.Sin(t * 5 + sparks[i].phase)));
+  }
+
+  # Progress bar.
+  track.SetOpacity(ease(t, 1.2, 2.0));
+  local.shown = Math.Int(progress * BAR_W);
+  if (shown != shown_progress && shown > 0) {
+    fill.SetImage(fill_img.Scale(shown, BAR_H));
+    shown_progress = shown;
+  }
+  fill.SetOpacity(ease(t, 1.2, 2.0));
+  status.SetOpacity(ease(t, 1.4, 2.2));
+}
+Plymouth.SetRefreshFunction(refresh);
+
+fun boot_progress(duration, value) {
+  if (value > progress) {
+    progress = clamp(value, 0, 1);
+  }
+}
+Plymouth.SetBootProgressFunction(boot_progress);
+
+fun on_message(text) {
+  show_status(text);
+}
+Plymouth.SetMessageFunction(on_message);
+
+fun on_status(text) {
+  # systemd reports unit names here; show the latest so the screen follows the real boot.
+  if (text != "") {
+    show_status(text);
+  }
+}
+Plymouth.SetUpdateStatusFunction(on_status);
+
+# --- password and questions (encrypted disks) ------------------------------------------------
+prompt = Sprite();
+prompt.SetZ(60);
+bullets = Sprite();
+bullets.SetZ(60);
+fun ask(label, answer) {
+  local.p = Image.Text(label, 1, 0.85, 0.8, 1, FONT);
+  prompt.SetImage(p);
+  prompt.SetX(Math.Int(CX - p.GetWidth() / 2));
+  prompt.SetY(Math.Int(BAR_Y - 80 * S));
+  prompt.SetOpacity(1);
+  local.b = Image.Text(answer, 1, 0.43, 0.24, 1, FONT);
+  bullets.SetImage(b);
+  bullets.SetX(Math.Int(CX - b.GetWidth() / 2));
+  bullets.SetY(Math.Int(BAR_Y - 50 * S));
+  bullets.SetOpacity(1);
+}
+fun display_password(label, count) {
+  local.dots = "";
+  for (local.i = 0; i < count; i++) {
+    dots += "● ";
+  }
+  ask(label, dots);
+}
+Plymouth.SetDisplayPasswordFunction(display_password);
+fun display_question(label, entry) {
+  ask(label, entry);
+}
+Plymouth.SetDisplayQuestionFunction(display_question);
+fun display_normal() {
+  prompt.SetOpacity(0);
+  bullets.SetOpacity(0);
+}
+Plymouth.SetDisplayNormalFunction(display_normal);
+
+# --- shutdown ---------------------------------------------------------------------------------
+if (Plymouth.GetMode() == "shutdown" || Plymouth.GetMode() == "reboot") {
+  shut_img = scaled("shutdown.png", S);
+  shut = Sprite(shut_img);
+  place(shut, CX - shut_img.GetWidth() / 2, BAR_Y - 6 * S, 33);
+  track.SetOpacity(0);
+}

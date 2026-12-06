@@ -1,6 +1,6 @@
 #!/bin/bash
 # Boot the ISO in QEMU (BIOS or UEFI) and check that the live system reaches a login prompt
-# and that the OpenClaw Gateway answers /health through a forwarded port.
+# and that the OpenClaw Gateway answers /health over TLS (nginx) through a forwarded port.
 #
 #   iso/test-boot.sh build/openclaw-0.1.0-amd64.iso bios|uefi
 #   iso/test-boot.sh build/disk.img bios|uefi      (a disk installed with iso/test-install.py)
@@ -12,6 +12,9 @@ port=${PORT:-28789}
 timeout=${BOOT_TIMEOUT:-1200}
 log=${LOG:-$(dirname "$iso")/boot-$mode.log}
 
+for tool in qemu-system-x86_64 curl; do
+  command -v "$tool" >/dev/null || { echo "missing $tool: apt-get install qemu-system-x86 curl ovmf" >&2; exit 1; }
+done
 accel=(-accel tcg)
 [ -w /dev/kvm ] && accel=(-accel kvm -cpu host)
 firmware=()
@@ -47,7 +50,8 @@ while [ $(( $(date +%s) - start )) -lt "$timeout" ]; do
   kill -0 "$qemu" 2>/dev/null || { echo "qemu exited early" >&2; break; }
   grep -q 'login:' "$log" && login=1
   if [ "$login" = 1 ]; then
-    health=$(curl -s --noproxy '*' --max-time 5 "http://127.0.0.1:$port/health" || true)
+    # Self-signed per machine: the check is that TLS answers and proxies to the gateway.
+    health=$(curl -s --insecure --noproxy '*' --max-time 5 "https://127.0.0.1:$port/health" || true)
     [ -n "$health" ] && break
   fi
   sleep 5

@@ -209,12 +209,12 @@ impl Provider {
             .ok_or_else(|| anyhow!("provider response has no choices"))?;
         let reply = &choice["message"];
         let mut content = Vec::new();
-        if let Some(text) = reply["content"].as_str() {
-            if !text.is_empty() {
-                content.push(Block::Text {
-                    text: text.to_string(),
-                });
-            }
+        if let Some(text) = reply["content"].as_str()
+            && !text.is_empty()
+        {
+            content.push(Block::Text {
+                text: text.to_string(),
+            });
         }
         if let Some(calls) = reply["tool_calls"].as_array() {
             for call in calls {

@@ -1,0 +1,30 @@
+#!/bin/sh
+# Create the Gateway's TLS key and self-signed certificate once (ECDSA P-256, 10 years).
+# Clients pin it by the SHA-256 fingerprint that `openclaw-tls-cert --fingerprint` prints.
+set -eu
+umask 077
+dir=/var/lib/openclaw-tls
+fingerprint() {
+  openssl x509 -in "$dir/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2
+}
+if [ "${1:-}" = --fingerprint ]; then
+  [ -f "$dir/cert.pem" ] || { echo "sin certificado todavía" >&2; exit 1; }
+  fingerprint
+  exit 0
+fi
+install -d -m 0700 "$dir"
+if [ -s "$dir/cert.pem" ] && [ -s "$dir/key.pem" ]; then
+  exit 0
+fi
+host=$(cat /etc/hostname 2>/dev/null || echo openclaw)
+tmp=$(mktemp -d "$dir/.new.XXXXXX")
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+  -keyout "$tmp/key.pem" -out "$tmp/cert.pem" -subj "/CN=$host" \
+  -addext "subjectAltName=DNS:$host,DNS:$host.local,DNS:localhost,IP:127.0.0.1" \
+  -addext "extendedKeyUsage=serverAuth" 2>/dev/null
+chmod 600 "$tmp/key.pem"
+chmod 644 "$tmp/cert.pem"
+mv "$tmp/key.pem" "$dir/key.pem"
+mv "$tmp/cert.pem" "$dir/cert.pem"
+rmdir "$tmp"
+echo "certificado TLS creado; huella SHA-256: $(fingerprint)"

@@ -1,0 +1,8 @@
+Source: https://github.com/supabase/supabase/tree/9140cc71a49e5d90fd83ce740655bb5c661ec2ff/docker
+License: Apache-2.0 (LICENSE)
+
+Copied unmodified: docker-compose.yml, volumes/, utils/generate-keys.sh.
+env.template is upstream .env.example with these changes:
+- every secret is empty; openclaw-apps generates them with utils/generate-keys.sh on enable;
+- no SMTP server and email auto-confirm on (single-machine install without mail);
+- phone sign-up off; pooler tenant "openclaw"; unused proxy/certbot/Google values empty.

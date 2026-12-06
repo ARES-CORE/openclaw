@@ -83,10 +83,10 @@ impl GatewayState {
             return false;
         }
         order.push_back(key.to_string());
-        if order.len() > 4096 {
-            if let Some(old) = order.pop_front() {
-                set.remove(&old);
-            }
+        if order.len() > 4096
+            && let Some(old) = order.pop_front()
+        {
+            set.remove(&old);
         }
         true
     }

@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenClaw Gateway TLS certificate (created once)
+Before=nginx.service
+ConditionPathExists=!/var/lib/openclaw-tls/cert.pem
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/openclaw-tls-cert
+
+[Install]
+WantedBy=multi-user.target

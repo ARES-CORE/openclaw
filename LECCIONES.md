@@ -56,3 +56,67 @@
 - **Causa raíz:** las etiquetas de volumen FAT admiten como máximo 11 caracteres.
 - **Regla:** usar `OPENCLAWESP`; probar el instalador de punta a punta en QEMU contra un disco virtual,
   no solo con `bash -n`.
+
+## 11. Compilar el fork de Engram en un entorno con red restringida
+- **Error:** `Could not resolve 'deb.debian.org'` dentro del `docker build` del fork.
+- **Causa raíz:** el entorno de desarrollo solo deja salir a hosts permitidos; Debian no lo está.
+- **Regla:** no rodear la restricción; la compilación del fork se verifica en el job `apps` del CI, que tiene
+  internet normal. Lo no ejecutado en local se declara como tal.
+
+## 12. Docker Hub limita descargas por IP
+- **Error:** `429 Too Many Requests` al bajar las imágenes de Supabase en paralelo.
+- **Causa raíz:** límite de descargas anónimas por IP compartida.
+- **Regla:** reintentar con `COMPOSE_PARALLEL_LIMIT=1` y espera; en el equipo final, un `docker login` evita el límite.
+
+## 13. Valores de ejemplo en plantillas de terceros
+- **Riesgo:** el `.env.example` de Supabase trae claves de demostración (JWT, contraseñas) públicas.
+- **Regla:** en el repo esas variables van vacías (`env.template`); `openclaw-apps` las genera al activar y
+  aborta si alguna queda vacía. Nada de valores de ejemplo que puedan acabar en producción.
+
+## 14. `bash -n` con varios archivos
+- **Error:** `bash -n a b c` solo comprueba `a`; los demás pasan como argumentos.
+- **Regla:** comprobar cada script en un bucle y sumar `shellcheck` (limpio incluso en nivel `info`).
+
+## 15. Token del Gateway creado a la vez por dos procesos
+- **Error (revisión):** el servicio y `openclaw-token` podían generar tokens distintos en el primer arranque;
+  el último en escribir pisaba al otro y el token mostrado no autenticaba.
+- **Causa raíz:** "leer, si no existe crear" sin exclusión.
+- **Regla:** publicar archivos compartidos de forma atómica: escribir un temporal completo y enlazarlo con
+  `hard_link` (falla si ya existe); quien pierde lee el del ganador. Cubierto por un test con 16 hilos.
+
+## 16. Escrituras concurrentes y validaciones tardías en scripts de sistema
+- **Errores (revisión):** dos `openclaw-setkey` a la vez perdían una clave; dos `openclaw-install` podían
+  pisarse en el mismo disco; un nombre de administrador existente (`root`) hacía fallar `useradd` después de
+  borrar el disco.
+- **Regla:** `flock` en toda lectura-modificación-escritura y sobre el dispositivo antes de tocarlo; validar
+  todo dato del usuario antes de la primera acción destructiva.
+
+## 17. Bearer token en claro por la red
+- **Riesgo (revisión):** el Gateway escuchaba en `0.0.0.0` sin TLS; cualquiera en la LAN podía leer el token.
+- **Regla:** los servicios propios escuchan en loopback y salen a la red solo detrás de TLS (nginx, TLS 1.3,
+  certificado por máquina fijado por huella). El test de arranque comprueba `/health` por HTTPS.
+
+## 18. Avisos de clippy de una versión nueva
+- **Error:** `collapsible_if` con Rust 1.97 en tres sitios: el CI (`-D warnings`) habría fallado.
+- **Regla:** correr `cargo clippy --all-targets -- -D warnings` con la versión fijada del CI antes de cada push.
+
+## 19. Un CI que nunca corrió no verifica nada
+- **Hecho:** el repositorio no muestra ninguna ejecución de GitHub Actions en la rama del ISO.
+- **Regla:** no dar por "verificado en CI" lo que no tiene una ejecución con resultado; decir qué se probó en
+  local y qué queda pendiente de que Actions esté habilitado.
+
+## 20. Directivas de nginx según la versión empaquetada
+- **Error:** `unknown directive "http2"`: nginx no arrancó en el ISO y el Gateway quedó sin acceso por TLS.
+- **Causa raíz:** `http2 on;` existe desde nginx 1.25.1; Ubuntu 24.04 trae 1.24.
+- **Regla:** escribir la configuración para la versión del paquete y validarla en el build con `nginx -t`
+  dentro del chroot (con un certificado desechable que se borra antes de empaquetar). Sin `listen [::]`: con
+  IPv6 deshabilitado nginx no arranca.
+
+## 21. `flock` sobre un disco y `udevadm settle`
+- **Error:** tras añadir el bloqueo exclusivo del disco, el instalador abortó con "Timed out for waiting the udev
+  queue being empty". La prueba de instalación lo detectó antes de publicar.
+- **Causa raíz:** udev no procesa un disco bloqueado por otro proceso (convención de systemd), así que
+  `udevadm settle` esperaba un trabajo que no podía avanzar mientras el instalador tuviera el bloqueo.
+- **Regla:** con el disco bloqueado, esperar a los nodos de partición que crea el kernel y leer metadatos con
+  `blkid -p` (sondeo directo); udev se pone al día al liberar el bloqueo. Toda corrección se vuelve a probar
+  de punta a punta.

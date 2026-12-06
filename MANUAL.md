@@ -151,15 +151,25 @@ archivo de Ubuntu era accesible por red.
 | Instalador y paquetes | `openclaw-install`, `/repo` | instalador de terminal que copia la raíz a disco (GPT, BIOS + UEFI); repositorio apt local con los paquetes usados |
 
 Además: `/casper/filesystem.manifest` (paquetes y versiones), `/sha256sums.txt` (integridad del medio) y fechas
-fijadas con `SOURCE_DATE_EPOCH` (fecha del último commit) para builds reproducibles.
+fijadas con `SOURCE_DATE_EPOCH` (fecha del último commit). Las versiones de paquetes son las del mirror en el
+momento del build: dos builds del mismo commit en días distintos pueden diferir; `filesystem.manifest` y `/repo`
+registran exactamente qué se instaló. Para fijarlas, apunta `MIRROR` y `SECURITY_MIRROR` a una instantánea
+(`https://snapshot.ubuntu.com/ubuntu/<AAAAMMDDTHHMMSSZ>`).
 
 ### Qué trae el sistema
 
 - `openclaw-gateway.service` (systemd): usuario de sistema `openclaw`, estado en `/var/lib/openclaw` (700),
-  `UMask=0077`, sistema de archivos protegido, reinicio automático. Escucha en `0.0.0.0:18789` con token.
+  `UMask=0077`, sistema de archivos protegido, reinicio automático. Escucha solo en `127.0.0.1:18790`, con token.
+- `nginx` publica el Gateway en la red con TLS 1.3: `https://<ip>:18789` y `wss://<ip>:18789`. El certificado
+  (ECDSA P-256, autofirmado, 10 años) lo crea `openclaw-tls.service` en el primer arranque en
+  `/var/lib/openclaw-tls`; el cliente lo fija por su huella: `sudo openclaw-tls-cert --fingerprint`. Así el token
+  nunca cruza la red en claro. En live el certificado vive en RAM y cambia en cada arranque.
 - Red por DHCP en cualquier interfaz cableada (`systemd-networkd`), DNS con `systemd-resolved`.
 - Consola en pantalla y en serie (`ttyS0`, 115200).
-- Usuario live `claw` con sudo; `root` bloqueado.
+- Usuario live `claw` con sudo sin contraseña (lo crea `casper`, como en todo medio live); `root` bloqueado.
+  Quien tiene la consola física de un live ya controla la máquina (puede arrancar cualquier medio), así que el
+  live sirve para probar e instalar, no para dejarlo en servicio. El sistema instalado no tiene autologin ni
+  sudo sin contraseña: solo el administrador creado al instalar, con su contraseña.
 - `sudo openclaw-token`: muestra el token del Gateway.
 - `sudo openclaw-setkey [VARIABLE]`: guarda una clave de proveedor en `/var/lib/openclaw/.env` (600) sin mostrarla
   ni pasarla por argumentos, y reinicia el servicio.
@@ -170,7 +180,7 @@ fijadas con `SOURCE_DATE_EPOCH` (fecha del último commit) para builds reproduci
 ### Construir
 
 ```bash
-sudo apt-get install debootstrap squashfs-tools grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dpkg-dev musl-tools
+sudo apt-get install debootstrap squashfs-tools grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dpkg-dev musl-tools npm file python3-pil fonts-dejavu-core
 cargo build --release --locked --target x86_64-unknown-linux-musl
 sudo iso/build.sh                     # resultado: build/openclaw-<versión>-amd64.iso y su .sha256
 sudo WITH_FIRMWARE=1 iso/build.sh     # añade linux-firmware (wifi, GPU); el ISO crece unos 500 MB
@@ -181,7 +191,7 @@ Variables: `SUITE`, `MIRROR`, `SECURITY_MIRROR`, `WORK`, `OUT`, `OPENCLAW_BIN`, 
 ### Probar
 
 ```bash
-sudo apt-get install qemu-system-x86 ovmf
+sudo apt-get install qemu-system-x86 ovmf curl
 iso/test-boot.sh build/openclaw-0.1.0-amd64.iso bios
 iso/test-boot.sh build/openclaw-0.1.0-amd64.iso uefi
 ```
@@ -201,6 +211,33 @@ Resultado verificado (QEMU TCG, sin KVM): ISO en BIOS y UEFI llega al login en ~
 en BIOS y UEFI con el Gateway activo. Estructura comprobada con `xorriso -indev <iso> -toc` (`Rock_Ridge Joliet`)
 y `-report_el_torito plain` (imágenes BIOS y UEFI, MBR/GPT híbrido).
 
+### Arranque ARES (animación de carga y menú)
+
+La firma visual del sistema es **ARES**: menú de GRUB y animación de arranque/apagado propios, a pantalla
+completa. Todo se genera en el build; en el repo solo hay código:
+
+| Archivo | Qué hace |
+|---|---|
+| `iso/splash/render.py` | dibuja con Pillow el logotipo ARES (letras vectoriales propias, sin fuente), su resplandor, los anillos HUD, chispas, haz de luz, destello, fondo y el fondo del menú GRUB |
+| `iso/splash/ares.script` | la animación (módulo `script` de Plymouth, 50 fps) |
+| `iso/splash/ares.plymouth` | declaración del tema |
+| `iso/splash/theme.txt` | tema de GRUB: menú con cristal oscuro y filo carmesí, cuenta atrás |
+
+Secuencia: barras de cine que se cierran → el fondo se enciende desde negro → un haz de luz se abre en el
+centro → el logotipo ARES sube desde el haz y su resplandor respira → anillos HUD que giran en sentidos
+opuestos → chispas que ascienden como brasas → un destello cruza el logotipo cada 4,5 s. La barra de progreso
+y la línea de estado son las reales del arranque (Plymouth/systemd); también pide contraseñas de discos
+cifrados con el mismo estilo. Al apagar muestra "APAGANDO".
+
+Las entradas normales llevan `quiet splash plymouth.ignore-serial-consoles` (la consola serie sigue mostrando
+el texto); "video seguro" arranca sin animación (`nomodeset`). El sistema instalado usa el mismo tema
+(`/usr/share/plymouth/themes/ares`, `/usr/share/grub/themes/ares`).
+
+Cambiar colores o texto: editar `render.py` y reconstruir. Previsualizar sin arrancar:
+`python3 -I iso/splash/render.py /tmp/ares && xdg-open /tmp/ares/grub/background.png`.
+Volver al tema de Ubuntu en un equipo instalado: `sudo update-alternatives --config default.plymouth` y
+`sudo update-initramfs -u`.
+
 ### Grabar en USB
 
 ```bash
@@ -211,3 +248,69 @@ sudo dd if=build/openclaw-0.1.0-amd64.iso of=/dev/sdX bs=4M conv=fsync status=pr
 
 El ISO no cambia nada del equipo hasta ejecutar `openclaw-install`. Para deshacer una instalación, reinstalar el
 disco con otro sistema. Para descartar la rama: `git branch -D ares/openclaw-iso` (y en el remoto, borrar la rama).
+
+## 13. Apps opcionales del sistema (memoria, facturación, base de datos, oficina)
+
+Cada app es un proyecto Docker Compose con versiones fijadas. El ISO trae las plantillas en
+`/usr/share/openclaw/apps`; no arranca ninguna hasta que se activa. Docker también queda apagado hasta entonces.
+
+| App | Qué es | Puerto | Origen |
+|---|---|---|---|
+| `engram` | Memoria (notas markdown con búsqueda semántica, MCP) | 4000 | Fork `sapplopez57-eng/engram` en el commit `fef5dc2b7ff8`, compilado en el equipo |
+| `invoiceninja` | Facturación | 8080 | Imagen `invoiceninja/invoiceninja-debian:5.14.1`, MySQL 8.4.13, Redis 8.6.9 |
+| `supabase` | Base de datos (Postgres 17, API REST, auth, storage, Studio) | 8000; Postgres 5432/6543 | Despliegue oficial de `supabase/supabase` copiado en `iso/apps/supabase` (ver `UPSTREAM.txt`) |
+| `univer` | Oficina: hoja de cálculo y documento en el navegador | 8090 | `@univerjs/presets` 1.6.2 compilado con Vite 8.4.1 en `iso/apps/univer/web` |
+
+### Uso
+
+```bash
+openclaw-apps list
+sudo openclaw-apps enable univer          # descarga, arranca y deja activa al reiniciar
+sudo openclaw-apps credentials supabase   # accesos generados
+sudo openclaw-apps status supabase
+sudo openclaw-apps logs engram
+sudo openclaw-apps disable invoiceninja   # para, conserva los datos
+sudo openclaw-apps purge invoiceninja     # para y BORRA los datos (pide escribir el nombre)
+```
+
+- `enable` copia la plantilla a `/var/lib/openclaw-apps/<app>` (700), genera los secretos una sola vez en `.env`
+  (600, con `openssl rand`; Supabase con su propio `utils/generate-keys.sh`) y activa
+  `openclaw-app@<app>.service`, que hace `docker compose up --wait` al arrancar y `down` al apagar.
+- `init` hace lo mismo sin arrancar nada (para revisar o ajustar la configuración antes).
+- Los secretos nunca se regeneran: perder `.env` de Engram (`ENCRYPTION_MASTER_KEY`) deja ilegibles sus notas
+  cifradas. Copia de seguridad: `/var/lib/openclaw-apps/`.
+- La primera activación necesita internet (imágenes y, en Engram, la compilación desde el fork: varios minutos).
+- Usar las apps tras instalar a disco: en el sistema live las imágenes y los datos viven en RAM.
+- Accesos: Engram → la primera cuenta registrada queda como administradora (registro por invitación después);
+  Invoice Ninja → usuario y contraseña generados; Supabase → Studio con usuario y contraseña generados, claves
+  `ANON_KEY` y `SERVICE_ROLE_KEY`; Univer → sin cuentas, guarda en el navegador.
+- Supabase sin servidor de correo: el registro de usuarios se confirma solo y el registro por teléfono está apagado.
+  Para enviar correo, poner `SMTP_*` en su `.env` y `sudo systemctl restart openclaw-app@supabase`.
+- RAM medida en reposo (2026-12-06, `docker stats`): Invoice Ninja ~1,1 GB; Supabase ~0,9 GB sin contar
+  funciones edge ni el pooler; Univer unos MB (solo nginx). Engram no se midió: añade Postgres, Qdrant y Ollama
+  con el modelo `nomic-embed-text`.
+
+### Probar
+
+```bash
+sudo iso/test-apps.sh                     # todas; o: sudo iso/test-apps.sh univer invoiceninja
+```
+
+Arranca cada app como lo hace el sistema (`openclaw-apps init` + `docker compose up --wait`), comprueba sus
+respuestas HTTP (web, login correcto e incorrecto, API con y sin clave, Studio con y sin clave, health) y la borra
+con sus datos. Las claves se pasan a `curl` por un archivo de configuración, nunca por argumentos.
+
+### CI
+
+`.github/workflows/iso.yml` (push a `main`, PR que toque `iso/`, `src/` o `Cargo.*`, o manual):
+
+- `iso`: compila el binario estático, construye el ISO, verifica Rock Ridge/Joliet y El Torito BIOS+UEFI, arranca
+  el live en BIOS y UEFI, instala a un disco virtual desde el live UEFI y arranca ese disco en UEFI y BIOS. Sube el
+  ISO y su `.sha256` como artefacto (7 días) y los registros de consola si algo falla.
+- `apps`: shellcheck, validación de los compose y `iso/test-apps.sh` con las cuatro apps (incluida la compilación
+  de Engram desde el fork).
+
+### Reversa
+
+`sudo openclaw-apps purge <app>` por app. Para quitar la capa entera del ISO: borrar `iso/apps`, `iso/test-apps.sh`,
+`openclaw-apps`, `openclaw-app@.service` y los paquetes `docker.io docker-compose-v2 git openssl` de `iso/build.sh`.

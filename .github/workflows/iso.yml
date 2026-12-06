@@ -1,0 +1,148 @@
+name: iso
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "iso/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/iso.yml"
+  pull_request:
+    paths:
+      - "iso/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/iso.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iso-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_STABLE: "1.97.0"
+  ISO: build/openclaw-0.1.0-amd64.iso
+
+jobs:
+  iso:
+    name: build, boot and install the ISO
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            musl-tools debootstrap squashfs-tools xorriso mtools dpkg-dev \
+            grub-pc-bin grub-efi-amd64-bin grub-common \
+            qemu-system-x86 ovmf curl file python3-pil fonts-dejavu-core
+
+      - name: Static OpenClaw binary
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/openclaw | grep -q 'static-pie linked'
+
+      - name: Build the ISO
+        run: sudo -E env "PATH=$PATH" iso/build.sh
+
+      - name: Check ISO structure
+        run: |
+          xorriso -indev "$ISO" -toc 2>&1 | tee toc.txt
+          grep -q 'ISO offers   : Rock_Ridge Joliet' toc.txt
+          xorriso -indev "$ISO" -report_el_torito plain 2>&1 | tee eltorito.txt
+          grep -q 'boot img :   1  BIOS' eltorito.txt
+          grep -q 'boot img :   2  UEFI' eltorito.txt
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Boot live (BIOS)
+        run: sudo iso/test-boot.sh "$ISO" bios
+
+      - name: Boot live (UEFI)
+        run: sudo iso/test-boot.sh "$ISO" uefi
+
+      - name: Install to disk from live UEFI, then boot the disk
+        run: |
+          sudo python3 -I iso/test-install.py "$ISO" build/disk.img uefi
+          sudo iso/test-boot.sh build/disk.img uefi
+          sudo iso/test-boot.sh build/disk.img bios
+
+      - name: Upload ISO
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openclaw-iso
+          path: |
+            build/openclaw-*.iso
+            build/openclaw-*.iso.sha256
+          retention-days: 7
+          compression-level: 0
+
+      - name: Boot logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: boot-logs
+          path: build/*.log
+          retention-days: 7
+
+  apps:
+    name: optional apps (memory, invoicing, database, office)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+
+      - name: Shell checks
+        run: |
+          for f in iso/build.sh iso/test-boot.sh iso/test-apps.sh iso/apps/stage.sh iso/rootfs/usr/local/sbin/*; do
+            bash -n "$f"
+          done
+          shellcheck -S warning iso/build.sh iso/test-boot.sh iso/test-apps.sh iso/apps/stage.sh iso/rootfs/usr/local/sbin/* iso/rootfs/etc/profile.d/openclaw.sh
+
+      - name: Compose files are valid
+        run: |
+          for f in iso/apps/engram/compose.yml iso/apps/invoiceninja/compose.yml iso/apps/univer/compose.yml; do
+            touch "$(dirname "$f")/.env"
+            docker compose -f "$f" --env-file "$(dirname "$f")/.env" config --quiet
+            rm "$(dirname "$f")/.env"
+          done
+          cp iso/apps/supabase/env.template iso/apps/supabase/.env
+          docker compose -f iso/apps/supabase/docker-compose.yml --env-file iso/apps/supabase/.env config --quiet
+          rm iso/apps/supabase/.env
+
+      - name: Start every app and check it answers
+        run: sudo -E env "PATH=$PATH" iso/test-apps.sh univer invoiceninja supabase engram
