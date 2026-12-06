@@ -31,12 +31,24 @@ log() { printf '\n==> %s\n' "$*"; }
 die() { echo "error: $*" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || die "run as root (debootstrap and chroot need it)"
-for tool in debootstrap mksquashfs grub-mkrescue xorriso dpkg-scanpackages mformat npm; do
-  command -v "$tool" >/dev/null || die "missing $tool: apt-get install debootstrap squashfs-tools grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dpkg-dev npm"
+for tool in debootstrap mksquashfs grub-mkrescue grub-mkfont xorriso dpkg-scanpackages mformat npm file; do
+  command -v "$tool" >/dev/null || die "missing $tool: apt-get install debootstrap squashfs-tools grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dpkg-dev npm file python3-pil fonts-dejavu-core"
 done
+python3 -c 'import PIL' 2>/dev/null || die "missing Pillow: apt-get install python3-pil fonts-dejavu-core"
 file "$OPENCLAW_BIN" | grep -q 'static-pie linked\|statically linked' \
   || die "$OPENCLAW_BIN must be the static musl build (cargo build --release --target x86_64-unknown-linux-musl)"
 
+# WORK is wiped below: refuse anything that is not a dedicated build directory.
+WORK=$(realpath -m "$WORK")
+case "$WORK" in
+  /|/bin|/boot|/dev|/etc|/home|/lib*|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/usr/*|/var|"$HOME")
+    die "WORK=$WORK is a system directory; point it at a dedicated build directory" ;;
+esac
+if [ -e "$WORK" ] && [ -n "$(ls -A "$WORK" 2>/dev/null)" ] && [ ! -f "$WORK/.openclaw-iso-work" ]; then
+  die "WORK=$WORK is not empty and was not created by this script; choose an empty directory"
+fi
+mkdir -p "$WORK"
+touch "$WORK/.openclaw-iso-work"
 rootfs=$WORK/rootfs
 media=$WORK/media
 mounted=()
@@ -93,7 +105,8 @@ packages=(
   iproute2 iputils-ping ca-certificates sudo less nano
   zstd util-linux gdisk dosfstools e2fsprogs squashfs-tools parted
   grub-pc-bin grub-efi-amd64-bin grub2-common grub-common
-  docker.io docker-compose-v2 git openssl
+  docker.io docker-compose-v2 git openssl nginx
+  plymouth plymouth-label fonts-dejavu-core
 )
 [ "$WITH_FIRMWARE" = 1 ] && packages+=(linux-firmware)
 in_root apt-get install -y -q --no-install-recommends "${packages[@]}"
@@ -108,7 +121,11 @@ chown -R root:root "$rootfs/usr/share/openclaw"
 install -d -m 0755 "$rootfs/usr/share/doc/openclaw"
 install -m 0644 "$repo_root/MANUAL.md" "$repo_root/LICENSE" "$rootfs/usr/share/doc/openclaw/"
 in_root useradd --system --home-dir /var/lib/openclaw --no-create-home --shell /usr/sbin/nologin openclaw
-in_root systemctl enable openclaw-gateway.service systemd-networkd.service systemd-resolved.service
+in_root systemctl enable openclaw-gateway.service systemd-networkd.service systemd-resolved.service \
+  openclaw-tls.service nginx.service
+# nginx serves only the Gateway's TLS front; the distribution's default site (port 80) is dropped.
+rm -f "$rootfs/etc/nginx/sites-enabled/default"
+ln -sf ../sites-available/openclaw-gateway "$rootfs/etc/nginx/sites-enabled/openclaw-gateway"
 # Docker only runs once an app is enabled (openclaw-apps enable starts it).
 in_root systemctl disable docker.service docker.socket containerd.service
 ln -sf /run/systemd/resolve/stub-resolv.conf "$rootfs/etc/resolv.conf"
@@ -129,6 +146,29 @@ Suites: ./
 Trusted: yes
 EOF
 in_root passwd -l root >/dev/null
+
+log "ARES boot artwork"
+art=$WORK/art
+rm -rf "$art"
+python3 -I "$here/splash/render.py" "$art"
+theme=$rootfs/usr/share/plymouth/themes/ares
+install -d -m 0755 "$theme"
+install -m 0644 "$art"/plymouth/*.png "$here/splash/ares.plymouth" "$here/splash/ares.script" "$theme/"
+in_root update-alternatives --install /usr/share/plymouth/themes/default.plymouth default.plymouth \
+  /usr/share/plymouth/themes/ares/ares.plymouth 300
+in_root update-alternatives --set default.plymouth /usr/share/plymouth/themes/ares/ares.plymouth
+# GRUB theme: on the medium for the live menu, and in the root for the installed system's menu.
+grub_theme=$media/boot/grub/themes/ares
+install -d -m 0755 "$grub_theme" "$rootfs/usr/share/grub/themes"
+install -m 0644 "$art"/grub/*.png "$here/splash/theme.txt" "$grub_theme/"
+dejavu=/usr/share/fonts/truetype/dejavu
+for size in 14 16 18; do
+  grub-mkfont -s "$size" -o "$grub_theme/dejavu-mono-$size.pf2" "$dejavu/DejaVuSansMono.ttf"
+done
+for size in 14 18; do
+  grub-mkfont -s "$size" -o "$grub_theme/dejavu-mono-bold-$size.pf2" "$dejavu/DejaVuSansMono-Bold.ttf"
+done
+cp -a "$grub_theme" "$rootfs/usr/share/grub/themes/ares"
 
 log "build initramfs"
 in_root update-initramfs -u -k all

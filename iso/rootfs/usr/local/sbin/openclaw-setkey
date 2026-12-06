@@ -11,6 +11,9 @@ IFS= read -r value
 stty echo 2>/dev/null || true
 echo
 [ -n "$value" ] || { echo "vacío; nada cambió" >&2; exit 1; }
+# One writer at a time: concurrent runs would each start from the same old file and drop a key.
+exec 9>/run/openclaw-setkey.lock
+flock 9
 tmp=$(mktemp /var/lib/openclaw/.env.XXXXXX)
 if [ -f "$env_file" ]; then
   grep -v "^${var}=" "$env_file" > "$tmp" || true   # grep exits 1 when no other line remains

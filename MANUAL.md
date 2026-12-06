@@ -151,15 +151,25 @@ archivo de Ubuntu era accesible por red.
 | Instalador y paquetes | `openclaw-install`, `/repo` | instalador de terminal que copia la raíz a disco (GPT, BIOS + UEFI); repositorio apt local con los paquetes usados |
 
 Además: `/casper/filesystem.manifest` (paquetes y versiones), `/sha256sums.txt` (integridad del medio) y fechas
-fijadas con `SOURCE_DATE_EPOCH` (fecha del último commit) para builds reproducibles.
+fijadas con `SOURCE_DATE_EPOCH` (fecha del último commit). Las versiones de paquetes son las del mirror en el
+momento del build: dos builds del mismo commit en días distintos pueden diferir; `filesystem.manifest` y `/repo`
+registran exactamente qué se instaló. Para fijarlas, apunta `MIRROR` y `SECURITY_MIRROR` a una instantánea
+(`https://snapshot.ubuntu.com/ubuntu/<AAAAMMDDTHHMMSSZ>`).
 
 ### Qué trae el sistema
 
 - `openclaw-gateway.service` (systemd): usuario de sistema `openclaw`, estado en `/var/lib/openclaw` (700),
-  `UMask=0077`, sistema de archivos protegido, reinicio automático. Escucha en `0.0.0.0:18789` con token.
+  `UMask=0077`, sistema de archivos protegido, reinicio automático. Escucha solo en `127.0.0.1:18790`, con token.
+- `nginx` publica el Gateway en la red con TLS 1.3: `https://<ip>:18789` y `wss://<ip>:18789`. El certificado
+  (ECDSA P-256, autofirmado, 10 años) lo crea `openclaw-tls.service` en el primer arranque en
+  `/var/lib/openclaw-tls`; el cliente lo fija por su huella: `sudo openclaw-tls-cert --fingerprint`. Así el token
+  nunca cruza la red en claro. En live el certificado vive en RAM y cambia en cada arranque.
 - Red por DHCP en cualquier interfaz cableada (`systemd-networkd`), DNS con `systemd-resolved`.
 - Consola en pantalla y en serie (`ttyS0`, 115200).
-- Usuario live `claw` con sudo; `root` bloqueado.
+- Usuario live `claw` con sudo sin contraseña (lo crea `casper`, como en todo medio live); `root` bloqueado.
+  Quien tiene la consola física de un live ya controla la máquina (puede arrancar cualquier medio), así que el
+  live sirve para probar e instalar, no para dejarlo en servicio. El sistema instalado no tiene autologin ni
+  sudo sin contraseña: solo el administrador creado al instalar, con su contraseña.
 - `sudo openclaw-token`: muestra el token del Gateway.
 - `sudo openclaw-setkey [VARIABLE]`: guarda una clave de proveedor en `/var/lib/openclaw/.env` (600) sin mostrarla
   ni pasarla por argumentos, y reinicia el servicio.
@@ -170,7 +180,7 @@ fijadas con `SOURCE_DATE_EPOCH` (fecha del último commit) para builds reproduci
 ### Construir
 
 ```bash
-sudo apt-get install debootstrap squashfs-tools grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dpkg-dev musl-tools
+sudo apt-get install debootstrap squashfs-tools grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dpkg-dev musl-tools npm file python3-pil fonts-dejavu-core
 cargo build --release --locked --target x86_64-unknown-linux-musl
 sudo iso/build.sh                     # resultado: build/openclaw-<versión>-amd64.iso y su .sha256
 sudo WITH_FIRMWARE=1 iso/build.sh     # añade linux-firmware (wifi, GPU); el ISO crece unos 500 MB
@@ -181,7 +191,7 @@ Variables: `SUITE`, `MIRROR`, `SECURITY_MIRROR`, `WORK`, `OUT`, `OPENCLAW_BIN`, 
 ### Probar
 
 ```bash
-sudo apt-get install qemu-system-x86 ovmf
+sudo apt-get install qemu-system-x86 ovmf curl
 iso/test-boot.sh build/openclaw-0.1.0-amd64.iso bios
 iso/test-boot.sh build/openclaw-0.1.0-amd64.iso uefi
 ```
@@ -200,6 +210,33 @@ Resultado verificado (QEMU TCG, sin KVM): ISO en BIOS y UEFI llega al login en ~
 `{"ok":true,"protocol":4}`; `openclaw-install` termina con 0 desde el live BIOS y UEFI, y el disco instalado arranca
 en BIOS y UEFI con el Gateway activo. Estructura comprobada con `xorriso -indev <iso> -toc` (`Rock_Ridge Joliet`)
 y `-report_el_torito plain` (imágenes BIOS y UEFI, MBR/GPT híbrido).
+
+### Arranque ARES (animación de carga y menú)
+
+La firma visual del sistema es **ARES**: menú de GRUB y animación de arranque/apagado propios, a pantalla
+completa. Todo se genera en el build; en el repo solo hay código:
+
+| Archivo | Qué hace |
+|---|---|
+| `iso/splash/render.py` | dibuja con Pillow el logotipo ARES (letras vectoriales propias, sin fuente), su resplandor, los anillos HUD, chispas, haz de luz, destello, fondo y el fondo del menú GRUB |
+| `iso/splash/ares.script` | la animación (módulo `script` de Plymouth, 50 fps) |
+| `iso/splash/ares.plymouth` | declaración del tema |
+| `iso/splash/theme.txt` | tema de GRUB: menú con cristal oscuro y filo carmesí, cuenta atrás |
+
+Secuencia: barras de cine que se cierran → el fondo se enciende desde negro → un haz de luz se abre en el
+centro → el logotipo ARES sube desde el haz y su resplandor respira → anillos HUD que giran en sentidos
+opuestos → chispas que ascienden como brasas → un destello cruza el logotipo cada 4,5 s. La barra de progreso
+y la línea de estado son las reales del arranque (Plymouth/systemd); también pide contraseñas de discos
+cifrados con el mismo estilo. Al apagar muestra "APAGANDO".
+
+Las entradas normales llevan `quiet splash plymouth.ignore-serial-consoles` (la consola serie sigue mostrando
+el texto); "modo seguro de video" arranca sin animación. El sistema instalado usa el mismo tema
+(`/usr/share/plymouth/themes/ares`, `/usr/share/grub/themes/ares`).
+
+Cambiar colores o texto: editar `render.py` y reconstruir. Previsualizar sin arrancar:
+`python3 -I iso/splash/render.py /tmp/ares && xdg-open /tmp/ares/grub/background.png`.
+Volver al tema de Ubuntu en un equipo instalado: `sudo update-alternatives --config default.plymouth` y
+`sudo update-initramfs -u`.
 
 ### Grabar en USB
 

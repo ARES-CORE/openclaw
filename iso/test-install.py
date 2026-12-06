@@ -21,9 +21,14 @@ if not os.path.exists(disk):
         f.truncate(4 << 30)
 fw = []
 if uefi:
+    pair = next(((c, v) for c, v in (
+        (f"/usr/share/OVMF/OVMF_CODE{x}.fd", f"/usr/share/OVMF/OVMF_VARS{x}.fd") for x in ("_4M", ""))
+        if os.path.exists(c) and os.path.exists(v)), None)
+    if pair is None:
+        sys.exit("OVMF not found: apt-get install ovmf")
     vars_copy = sock_path + ".vars"
-    subprocess.run(["cp", "/usr/share/OVMF/OVMF_VARS_4M.fd", vars_copy], check=True)
-    fw = ["-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+    subprocess.run(["cp", pair[1], vars_copy], check=True)
+    fw = ["-drive", f"if=pflash,format=raw,readonly=on,file={pair[0]}",
           "-drive", f"if=pflash,format=raw,file={vars_copy}"]
 if os.path.exists(sock_path):
     os.unlink(sock_path)
@@ -59,12 +64,12 @@ def send(line):
 try:
     expect("login:", 900); time.sleep(3); send("claw")
     expect("$ ", 120)
-    send("sudo openclaw-install /dev/vda; echo INSTALL_RC=$?")
+    send("sudo openclaw-install /dev/vda; echo INSTALL_RC_$((6*7))=$?")
     expect("para confirmar:", 120); send("/dev/vda")
     expect("administrador:", 60); send("admin1")
     expect("Contrase", 60); send("Prueba-123")
     expect("Repite", 60); send("Prueba-123")
-    expect("INSTALL_RC=", 1800)
+    expect("INSTALL_RC_42=", 1800)
     time.sleep(1)
     try:
         d = s.recv(4096); log.write(d); buf += d

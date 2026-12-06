@@ -1,0 +1,43 @@
+# ARES GRUB theme (background and selection pixmaps rendered by render.py at build time).
+title-text: ""
+desktop-image: "background.png"
+desktop-color: "#000000"
+terminal-font: "DejaVu Sans Mono Regular 16"
+terminal-box: "select_*.png"
+
++ boot_menu {
+    left = 22%
+    top = 56%
+    width = 56%
+    height = 24%
+    item_font = "DejaVu Sans Mono Regular 18"
+    selected_item_font = "DejaVu Sans Mono Bold 18"
+    item_color = "#b8a8a3"
+    selected_item_color = "#ffe2d2"
+    item_height = 40
+    item_padding = 14
+    item_spacing = 6
+    selected_item_pixmap_style = "select_*.png"
+    scrollbar = false
+}
+
++ label {
+    left = 30%
+    top = 82%
+    width = 40%
+    align = "center"
+    id = "__timeout__"
+    text = "ARRANQUE AUTOMÁTICO EN %d s"
+    color = "#e21c2d"
+    font = "DejaVu Sans Mono Bold 14"
+}
+
++ label {
+    left = 30%
+    top = 86%
+    width = 40%
+    align = "center"
+    text = "↑ ↓ elegir   ·   Intro arrancar   ·   e editar"
+    color = "#6f5f5b"
+    font = "DejaVu Sans Mono Regular 14"
+}

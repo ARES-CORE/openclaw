@@ -16,6 +16,9 @@ done
 [ -n "$squash" ] || die "no encuentro filesystem.squashfs; arranca desde el ISO de OpenClaw"
 media_dev=$(findmnt -no SOURCE /cdrom 2>/dev/null || true)
 case "$media_dev" in "$disk"*) die "$disk es el medio de arranque";; esac
+# Exclusive lock on the device (the convention udev and systemd-repart honour) for the whole install.
+exec 9<"$disk"
+flock -n 9 || die "$disk está en uso por otra instalación o herramienta"
 
 echo "Se BORRARÁ todo en $disk:"
 lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "$disk"
@@ -23,7 +26,11 @@ read -r -p "Escribe el nombre del disco ($disk) para confirmar: " answer
 [ "$answer" = "$disk" ] || die "cancelado"
 read -r -p "Usuario administrador: " admin
 [[ "$admin" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "nombre de usuario inválido"
-[ "$admin" != openclaw ] || die "el usuario openclaw está reservado para el servicio"
+# Any account already in the installed system (root, openclaw, system users) is rejected now,
+# before the disk is touched, so useradd cannot fail after partitioning.
+if unsquashfs -cat "$squash" etc/passwd | cut -d: -f1 | grep -qxF "$admin"; then
+  die "el usuario $admin ya existe en el sistema; elige otro nombre"
+fi
 read -r -s -p "Contraseña: " pass1; echo
 read -r -s -p "Repite la contraseña: " pass2; echo
 if [ -z "$pass1" ] || [ "$pass1" != "$pass2" ]; then die "las contraseñas no coinciden o están vacías"; fi
@@ -72,8 +79,12 @@ install -d "$target/etc/default/grub.d"
 cat > "$target/etc/default/grub.d/openclaw.cfg" <<'GRUBCFG'
 GRUB_TIMEOUT=3
 GRUB_TIMEOUT_STYLE=menu
-GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200n8"
-GRUB_TERMINAL="console serial"
+GRUB_CMDLINE_LINUX="console=ttyS0,115200n8 console=tty0"
+GRUB_CMDLINE_LINUX_DEFAULT="quiet splash plymouth.ignore-serial-consoles"
+GRUB_TERMINAL_INPUT="console serial"
+GRUB_TERMINAL_OUTPUT="gfxterm serial"
+GRUB_GFXMODE=auto
+GRUB_THEME=/usr/share/grub/themes/ares/theme.txt
 GRUB_SERIAL_COMMAND="serial --unit=0 --speed=115200"
 GRUBCFG
 chroot "$target" update-grub

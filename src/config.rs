@@ -347,17 +347,18 @@ pub fn load_env_file(path: &Path) -> Result<usize> {
 
 /// Return the Gateway shared token: `OPENCLAW_GATEWAY_TOKEN`, else the token file,
 /// else a freshly generated token persisted with mode 0600.
+///
+/// Concurrent first callers (the service and `openclaw gateway token`) agree on one token:
+/// each writes a complete private temp file and publishes it with a hard link, which fails
+/// if the token file already exists; the loser reads the winner's token.
 pub fn gateway_token(paths: &Paths) -> Result<String> {
-    if let Ok(token) = std::env::var("OPENCLAW_GATEWAY_TOKEN") {
-        if !token.trim().is_empty() {
-            return Ok(token.trim().to_string());
-        }
+    if let Ok(token) = std::env::var("OPENCLAW_GATEWAY_TOKEN")
+        && !token.trim().is_empty()
+    {
+        return Ok(token.trim().to_string());
     }
-    match std::fs::read_to_string(&paths.gateway_token_file) {
-        Ok(token) if !token.trim().is_empty() => return Ok(token.trim().to_string()),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("cannot read the gateway token file"),
+    if let Some(token) = read_token_file(&paths.gateway_token_file)? {
+        return Ok(token);
     }
     paths.ensure_state_dir()?;
     let token = format!(
@@ -365,8 +366,35 @@ pub fn gateway_token(paths: &Paths) -> Result<String> {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    write_private(&paths.gateway_token_file, &token)?;
-    Ok(token)
+    let staged = paths
+        .state_dir
+        .join(format!(".gateway.token.{}", uuid::Uuid::new_v4().simple()));
+    write_private(&staged, &token)?;
+    let published = std::fs::hard_link(&staged, &paths.gateway_token_file);
+    let _ = std::fs::remove_file(&staged);
+    match published {
+        Ok(()) => Ok(token),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match read_token_file(&paths.gateway_token_file)? {
+                Some(existing) => Ok(existing),
+                // An empty file left by hand: replace it rather than fail forever.
+                None => {
+                    write_private(&paths.gateway_token_file, &token)?;
+                    Ok(token)
+                }
+            }
+        }
+        Err(error) => Err(error).context("cannot publish the gateway token file"),
+    }
+}
+
+fn read_token_file(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(token) if !token.trim().is_empty() => Ok(Some(token.trim().to_string())),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("cannot read the gateway token file"),
+    }
 }
 
 /// Write a file readable only by the owner.
@@ -464,5 +492,23 @@ mod tests {
             api_key: Some("sk-secret-value".into()),
         };
         assert!(!format!("{resolved:?}").contains("sk-secret"));
+    }
+
+    #[test]
+    fn concurrent_first_calls_share_one_token() {
+        let dir = std::env::temp_dir().join(format!("openclaw-token-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_state_dir(dir.clone());
+        let tokens: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| gateway_token(&paths).unwrap()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let on_disk = std::fs::read_to_string(&paths.gateway_token_file).unwrap();
+        assert!(tokens.iter().all(|t| t == on_disk.trim()));
+        assert_eq!(on_disk.len(), 64);
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1, "staged temp files must be removed");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

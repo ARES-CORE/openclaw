@@ -76,3 +76,31 @@
 ## 14. `bash -n` con varios archivos
 - **Error:** `bash -n a b c` solo comprueba `a`; los demás pasan como argumentos.
 - **Regla:** comprobar cada script en un bucle y sumar `shellcheck` (limpio incluso en nivel `info`).
+
+## 15. Token del Gateway creado a la vez por dos procesos
+- **Error (revisión):** el servicio y `openclaw-token` podían generar tokens distintos en el primer arranque;
+  el último en escribir pisaba al otro y el token mostrado no autenticaba.
+- **Causa raíz:** "leer, si no existe crear" sin exclusión.
+- **Regla:** publicar archivos compartidos de forma atómica: escribir un temporal completo y enlazarlo con
+  `hard_link` (falla si ya existe); quien pierde lee el del ganador. Cubierto por un test con 16 hilos.
+
+## 16. Escrituras concurrentes y validaciones tardías en scripts de sistema
+- **Errores (revisión):** dos `openclaw-setkey` a la vez perdían una clave; dos `openclaw-install` podían
+  pisarse en el mismo disco; un nombre de administrador existente (`root`) hacía fallar `useradd` después de
+  borrar el disco.
+- **Regla:** `flock` en toda lectura-modificación-escritura y sobre el dispositivo antes de tocarlo; validar
+  todo dato del usuario antes de la primera acción destructiva.
+
+## 17. Bearer token en claro por la red
+- **Riesgo (revisión):** el Gateway escuchaba en `0.0.0.0` sin TLS; cualquiera en la LAN podía leer el token.
+- **Regla:** los servicios propios escuchan en loopback y salen a la red solo detrás de TLS (nginx, TLS 1.3,
+  certificado por máquina fijado por huella). El test de arranque comprueba `/health` por HTTPS.
+
+## 18. Avisos de clippy de una versión nueva
+- **Error:** `collapsible_if` con Rust 1.97 en tres sitios: el CI (`-D warnings`) habría fallado.
+- **Regla:** correr `cargo clippy --all-targets -- -D warnings` con la versión fijada del CI antes de cada push.
+
+## 19. Un CI que nunca corrió no verifica nada
+- **Hecho:** el repositorio no muestra ninguna ejecución de GitHub Actions en la rama del ISO.
+- **Regla:** no dar por "verificado en CI" lo que no tiene una ejecución con resultado; decir qué se probó en
+  local y qué queda pendiente de que Actions esté habilitado.
