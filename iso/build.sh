@@ -157,6 +157,7 @@ echo "OpenClaw $VERSION $ARCH ($SUITE) $(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%
 (cd "$media" && find . -type f ! -name sha256sums.txt -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > sha256sums.txt)
 
 log "ISO $OUT"
-grub-mkrescue -o "$OUT" "$media" -- -V OPENCLAW -r -J -joliet-long
+# Extra arguments go to "xorriso -as mkisofs" (no "--": after it xorriso would read native commands).
+grub-mkrescue -o "$OUT" "$media" -V OPENCLAW -r -J -joliet-long
 sha256sum "$OUT" | tee "$OUT.sha256"
 ls -l "$OUT"

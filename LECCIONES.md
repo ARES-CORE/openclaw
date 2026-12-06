@@ -43,3 +43,10 @@
 - **Regla:** para builds reproducibles exportar solo `SOURCE_DATE_EPOCH`; no duplicar la fecha con opciones.
   El kernel se copia con `install -m 0644` (en `/boot` viene en 0600) y el rootfs lleva `zstd` para que el
   initramfs no caiga a gzip.
+
+## 9. Argumentos extra de `grub-mkrescue`
+- **Error:** `xorriso : FAILURE : Not a known command: '-joliet-long'`.
+- **Causa raíz:** grub-mkrescue pasa sus argumentos extra a `xorriso -as mkisofs`; tras un `--` xorriso
+  vuelve a su modo nativo y ya no entiende opciones de mkisofs.
+- **Regla:** poner `-V -r -J -joliet-long` sin `--` y verificar con
+  `xorriso -indev <iso> -toc` (debe decir `ISO offers: Rock_Ridge Joliet`) y `-report_el_torito plain`.
