@@ -1,0 +1,50 @@
+#!/bin/bash
+# Boot the ISO in QEMU (BIOS or UEFI) and check that the live system reaches a login prompt
+# and that the OpenClaw Gateway answers /health through a forwarded port.
+#
+#   iso/test-boot.sh build/openclaw-0.1.0-amd64.iso bios|uefi
+set -euo pipefail
+
+iso=${1:?usage: test-boot.sh <iso> [bios|uefi]}
+mode=${2:-bios}
+port=${PORT:-28789}
+timeout=${BOOT_TIMEOUT:-1200}
+log=${LOG:-$(dirname "$iso")/boot-$mode.log}
+
+accel=(-accel tcg)
+[ -w /dev/kvm ] && accel=(-accel kvm -cpu host)
+firmware=()
+if [ "$mode" = uefi ]; then
+  code=$(ls /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd 2>/dev/null | head -1)
+  [ -n "$code" ] || { echo "OVMF not found: apt-get install ovmf" >&2; exit 1; }
+  vars=$(mktemp)
+  cp "$(dirname "$code")/OVMF_VARS_4M.fd" "$vars" 2>/dev/null || cp "$(dirname "$code")/OVMF_VARS.fd" "$vars"
+  firmware=(-drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$vars")
+fi
+
+: > "$log"
+qemu-system-x86_64 "${accel[@]}" -m 2048 -smp 2 "${firmware[@]}" \
+  -cdrom "$iso" -boot d \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:18789" -device virtio-net-pci,netdev=n0 \
+  -display none -serial "file:$log" -monitor none &
+qemu=$!
+trap 'kill $qemu 2>/dev/null || true' EXIT
+
+start=$(date +%s)
+login=0
+health=""
+while [ $(( $(date +%s) - start )) -lt "$timeout" ]; do
+  kill -0 "$qemu" 2>/dev/null || { echo "qemu exited early" >&2; break; }
+  grep -q 'login:' "$log" && login=1
+  if [ "$login" = 1 ]; then
+    health=$(curl -s --noproxy '*' --max-time 5 "http://127.0.0.1:$port/health" || true)
+    [ -n "$health" ] && break
+  fi
+  sleep 5
+done
+elapsed=$(( $(date +%s) - start ))
+
+echo "mode=$mode elapsed=${elapsed}s login=$login"
+echo "health=$health"
+grep -E 'Started openclaw-gateway|OpenClaw Gateway|gateway listening' "$log" | tail -3 || true
+[ "$login" = 1 ] && [[ "$health" == *'"ok":true'* ]]

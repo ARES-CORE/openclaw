@@ -1,0 +1,162 @@
+#!/bin/bash
+# Build the OpenClaw live/installer ISO (BIOS + UEFI hybrid, ISO9660 + Rock Ridge + Joliet).
+#
+#   sudo OPENCLAW_BIN=target/x86_64-unknown-linux-musl/release/openclaw iso/build.sh
+#
+# Layout of the result:
+#   /boot/grub/grub.cfg            GRUB menu (BIOS El Torito + EFI image from grub-mkrescue)
+#   /casper/vmlinuz, /casper/initrd    kernel and casper initramfs
+#   /casper/filesystem.squashfs    compressed root, mounted with an overlay in RAM
+#   /casper/filesystem.manifest    installed package list
+#   /repo                          local apt repository with the packages used to build the root
+#   /sha256sums.txt                checksums of every file on the medium
+set -euo pipefail
+umask 022
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo_root=$(cd "$here/.." && pwd)
+
+SUITE=${SUITE:-noble}
+MIRROR=${MIRROR:-http://archive.ubuntu.com/ubuntu}
+SECURITY_MIRROR=${SECURITY_MIRROR:-http://security.ubuntu.com/ubuntu}
+ARCH=amd64
+WITH_FIRMWARE=${WITH_FIRMWARE:-0}
+WORK=${WORK:-$repo_root/build/iso}
+OPENCLAW_BIN=${OPENCLAW_BIN:-$repo_root/target/x86_64-unknown-linux-musl/release/openclaw}
+VERSION=$("$OPENCLAW_BIN" --version | awk '{print $2}')
+OUT=${OUT:-$repo_root/build/openclaw-$VERSION-$ARCH.iso}
+export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$repo_root" log -1 --format=%ct 2>/dev/null || date +%s)}
+
+log() { printf '\n==> %s\n' "$*"; }
+die() { echo "error: $*" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "run as root (debootstrap and chroot need it)"
+for tool in debootstrap mksquashfs grub-mkrescue xorriso dpkg-scanpackages mformat; do
+  command -v "$tool" >/dev/null || die "missing $tool: apt-get install debootstrap squashfs-tools grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dpkg-dev"
+done
+file "$OPENCLAW_BIN" | grep -q 'static-pie linked\|statically linked' \
+  || die "$OPENCLAW_BIN must be the static musl build (cargo build --release --target x86_64-unknown-linux-musl)"
+
+rootfs=$WORK/rootfs
+media=$WORK/media
+mounted=()
+cleanup() {
+  for (( i=${#mounted[@]}-1; i>=0; i-- )); do umount -l "${mounted[$i]}" 2>/dev/null || true; done
+}
+trap cleanup EXIT
+bind() { mount --bind "/$1" "$rootfs/$1"; mounted+=("$rootfs/$1"); }
+# Clean environment inside the chroot; keep only proxy settings so package downloads work behind one.
+in_root() {
+  local keep=()
+  for v in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
+    [ -n "${!v:-}" ] && keep+=("$v=${!v}")
+  done
+  chroot "$rootfs" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 "${keep[@]}" "$@"
+}
+
+log "clean work directory $WORK"
+rm -rf "$rootfs" "$media"
+mkdir -p "$rootfs" "$media/casper" "$media/boot/grub" "$media/repo" "$media/.disk" "$(dirname "$OUT")"
+
+log "debootstrap $SUITE from $MIRROR"
+debootstrap --arch="$ARCH" --variant=minbase --components=main,restricted,universe \
+  "$SUITE" "$rootfs" "$MIRROR"
+
+bind dev; bind dev/pts; bind proc; bind sys
+
+cat > "$rootfs/etc/apt/sources.list.d/ubuntu.sources" <<EOF
+Types: deb
+URIs: $MIRROR
+Suites: $SUITE $SUITE-updates
+Components: main restricted universe
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: $SECURITY_MIRROR
+Suites: $SUITE-security
+Components: main restricted universe
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF
+: > "$rootfs/etc/apt/sources.list"
+# Never start services inside the build chroot.
+printf '#!/bin/sh\nexit 101\n' > "$rootfs/usr/sbin/policy-rc.d"
+chmod 755 "$rootfs/usr/sbin/policy-rc.d"
+
+log "install packages"
+in_root apt-get update -q
+kernel=$(in_root apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/{print $2; exit}')
+[ -n "$kernel" ] || die "cannot resolve the generic kernel package"
+modules_extra=${kernel/linux-image-/linux-modules-extra-}
+packages=(
+  "$kernel" "$modules_extra" casper initramfs-tools
+  systemd-sysv systemd-resolved udev kmod dbus
+  iproute2 iputils-ping ca-certificates sudo less nano
+  zstd util-linux gdisk dosfstools e2fsprogs squashfs-tools parted
+  grub-pc-bin grub-efi-amd64-bin grub2-common grub-common
+)
+[ "$WITH_FIRMWARE" = 1 ] && packages+=(linux-firmware)
+in_root apt-get install -y -q --no-install-recommends "${packages[@]}"
+
+log "install OpenClaw"
+install -m 0755 "$OPENCLAW_BIN" "$rootfs/usr/local/bin/openclaw"
+cp -a "$here/rootfs/." "$rootfs/"
+install -d -m 0755 "$rootfs/usr/share/doc/openclaw"
+install -m 0644 "$repo_root/MANUAL.md" "$repo_root/LICENSE" "$rootfs/usr/share/doc/openclaw/"
+in_root useradd --system --home-dir /var/lib/openclaw --no-create-home --shell /usr/sbin/nologin openclaw
+in_root systemctl enable openclaw-gateway.service systemd-networkd.service systemd-resolved.service
+ln -sf /run/systemd/resolve/stub-resolv.conf "$rootfs/etc/resolv.conf"
+echo openclaw > "$rootfs/etc/hostname"
+printf '127.0.0.1 localhost\n127.0.1.1 openclaw\n::1 localhost ip6-localhost ip6-loopback\n' > "$rootfs/etc/hosts"
+cat > "$rootfs/etc/casper.conf" <<'EOF'
+export USERNAME="claw"
+export USERFULLNAME="OpenClaw live"
+export HOST="openclaw"
+export BUILD_SYSTEM="Ubuntu"
+export FLAVOUR="OpenClaw"
+EOF
+cat > "$rootfs/etc/apt/sources.list.d/openclaw-media.sources" <<'EOF'
+# Packages shipped on the OpenClaw medium (live session only; the installer removes this file).
+Types: deb
+URIs: file:/cdrom/repo
+Suites: ./
+Trusted: yes
+EOF
+in_root passwd -l root >/dev/null
+
+log "build initramfs"
+in_root update-initramfs -u -k all
+
+log "local package repository"
+cp "$rootfs"/var/cache/apt/archives/*.deb "$media/repo/"
+(cd "$media/repo" && dpkg-scanpackages --multiversion . /dev/null 2>/dev/null > Packages && gzip -9n -k Packages)
+
+log "kernel and manifest"
+install -m 0644 "$rootfs"/boot/vmlinuz-* "$media/casper/vmlinuz"
+install -m 0644 "$rootfs"/boot/initrd.img-* "$media/casper/initrd"
+in_root dpkg-query -W --showformat='${Package}\t${Version}\n' > "$media/casper/filesystem.manifest"
+
+log "trim the root filesystem"
+rm -f "$rootfs/usr/sbin/policy-rc.d"
+in_root apt-get clean
+rm -rf "$rootfs"/var/lib/apt/lists/* "$rootfs"/tmp/* "$rootfs"/var/tmp/* "$rootfs"/var/log/*.log \
+       "$rootfs"/var/cache/debconf/*-old "$rootfs"/var/lib/dpkg/*-old
+: > "$rootfs/etc/machine-id"
+rm -f "$rootfs/var/lib/dbus/machine-id"
+
+cleanup
+mounted=()
+
+log "squashfs"
+du -sx --block-size=1 "$rootfs" | cut -f1 > "$media/casper/filesystem.size"
+# mksquashfs reads SOURCE_DATE_EPOCH itself (and refuses -mkfs-time/-all-time alongside it).
+mksquashfs "$rootfs" "$media/casper/filesystem.squashfs" -noappend -comp zstd -Xcompression-level 19 -quiet
+
+log "boot files"
+install -m 0644 "$here/boot/grub.cfg" "$media/boot/grub/grub.cfg"
+echo "OpenClaw $VERSION $ARCH ($SUITE) $(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d)" > "$media/.disk/info"
+(cd "$media" && find . -type f ! -name sha256sums.txt -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > sha256sums.txt)
+
+log "ISO $OUT"
+grub-mkrescue -o "$OUT" "$media" -- -V OPENCLAW -r -J -joliet-long
+sha256sum "$OUT" | tee "$OUT.sha256"
+ls -l "$OUT"

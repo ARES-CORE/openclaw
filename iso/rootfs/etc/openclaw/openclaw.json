@@ -1,0 +1,7 @@
+// OpenClaw appliance config. API keys go in /var/lib/openclaw/.env (mode 600), never here.
+{
+  agent: { model: "anthropic/claude-sonnet-5-5", workspace: "/var/lib/openclaw/workspace" },
+  // The appliance serves the LAN; token auth is mandatory on a non-loopback bind.
+  gateway: { bind: "0.0.0.0", port: 18789, auth: { mode: "token" }, http: { chatCompletions: false } },
+  tools: { confineToWorkspace: true, execTimeoutSecs: 120 },
+}
