@@ -6,9 +6,9 @@ map $http_upgrade $connection_upgrade {
 }
 
 server {
-    listen 18789 ssl;
-    listen [::]:18789 ssl;
-    http2 on;
+    # nginx 1.24 (Ubuntu 24.04): http2 is a listen parameter; the "http2" directive needs 1.25.1+.
+    # IPv4 only: an IPv6 listen makes nginx fail to start on machines booted with IPv6 disabled.
+    listen 18789 ssl http2;
     server_name _;
 
     ssl_certificate     /var/lib/openclaw-tls/cert.pem;

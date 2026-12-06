@@ -126,6 +126,10 @@ in_root systemctl enable openclaw-gateway.service systemd-networkd.service syste
 # nginx serves only the Gateway's TLS front; the distribution's default site (port 80) is dropped.
 rm -f "$rootfs/etc/nginx/sites-enabled/default"
 ln -sf ../sites-available/openclaw-gateway "$rootfs/etc/nginx/sites-enabled/openclaw-gateway"
+# Validate the nginx configuration with the packaged nginx and a throwaway certificate.
+in_root /usr/local/sbin/openclaw-tls-cert >/dev/null
+in_root nginx -t -q || die "nginx configuration test failed"
+rm -rf "$rootfs/var/lib/openclaw-tls"
 # Docker only runs once an app is enabled (openclaw-apps enable starts it).
 in_root systemctl disable docker.service docker.socket containerd.service
 ln -sf /run/systemd/resolve/stub-resolv.conf "$rootfs/etc/resolv.conf"

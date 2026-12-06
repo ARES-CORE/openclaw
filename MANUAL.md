@@ -230,7 +230,7 @@ y la línea de estado son las reales del arranque (Plymouth/systemd); también p
 cifrados con el mismo estilo. Al apagar muestra "APAGANDO".
 
 Las entradas normales llevan `quiet splash plymouth.ignore-serial-consoles` (la consola serie sigue mostrando
-el texto); "modo seguro de video" arranca sin animación. El sistema instalado usa el mismo tema
+el texto); "video seguro" arranca sin animación (`nomodeset`). El sistema instalado usa el mismo tema
 (`/usr/share/plymouth/themes/ares`, `/usr/share/grub/themes/ares`).
 
 Cambiar colores o texto: editar `render.py` y reconstruir. Previsualizar sin arrancar:

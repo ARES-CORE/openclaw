@@ -104,3 +104,19 @@
 - **Hecho:** el repositorio no muestra ninguna ejecución de GitHub Actions en la rama del ISO.
 - **Regla:** no dar por "verificado en CI" lo que no tiene una ejecución con resultado; decir qué se probó en
   local y qué queda pendiente de que Actions esté habilitado.
+
+## 20. Directivas de nginx según la versión empaquetada
+- **Error:** `unknown directive "http2"`: nginx no arrancó en el ISO y el Gateway quedó sin acceso por TLS.
+- **Causa raíz:** `http2 on;` existe desde nginx 1.25.1; Ubuntu 24.04 trae 1.24.
+- **Regla:** escribir la configuración para la versión del paquete y validarla en el build con `nginx -t`
+  dentro del chroot (con un certificado desechable que se borra antes de empaquetar). Sin `listen [::]`: con
+  IPv6 deshabilitado nginx no arranca.
+
+## 21. `flock` sobre un disco y `udevadm settle`
+- **Error:** tras añadir el bloqueo exclusivo del disco, el instalador abortó con "Timed out for waiting the udev
+  queue being empty". La prueba de instalación lo detectó antes de publicar.
+- **Causa raíz:** udev no procesa un disco bloqueado por otro proceso (convención de systemd), así que
+  `udevadm settle` esperaba un trabajo que no podía avanzar mientras el instalador tuviera el bloqueo.
+- **Regla:** con el disco bloqueado, esperar a los nodos de partición que crea el kernel y leer metadatos con
+  `blkid -p` (sondeo directo); udev se pone al día al liberar el bloqueo. Toda corrección se vuelve a probar
+  de punta a punta.
