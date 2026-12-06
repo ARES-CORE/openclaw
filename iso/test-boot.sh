@@ -3,9 +3,10 @@
 # and that the OpenClaw Gateway answers /health through a forwarded port.
 #
 #   iso/test-boot.sh build/openclaw-0.1.0-amd64.iso bios|uefi
+#   iso/test-boot.sh build/disk.img bios|uefi      (a disk installed with iso/test-install.py)
 set -euo pipefail
 
-iso=${1:?usage: test-boot.sh <iso> [bios|uefi]}
+iso=${1:?usage: test-boot.sh <iso|disk.img> [bios|uefi]}
 mode=${2:-bios}
 port=${PORT:-28789}
 timeout=${BOOT_TIMEOUT:-1200}
@@ -28,9 +29,12 @@ if [ "$mode" = uefi ]; then
   firmware=(-drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$vars")
 fi
 
+media=(-cdrom "$iso" -boot d)
+[[ "$iso" == *.iso ]] || media=(-drive "file=$iso,if=virtio,format=raw" -boot c)
+
 : > "$log"
 qemu-system-x86_64 "${accel[@]}" -m 2048 -smp 2 "${firmware[@]}" \
-  -cdrom "$iso" -boot d \
+  "${media[@]}" \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:18789" -device virtio-net-pci,netdev=n0 \
   -display none -serial "file:$log" -monitor none &
 qemu=$!

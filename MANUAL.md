@@ -189,6 +189,18 @@ iso/test-boot.sh build/openclaw-0.1.0-amd64.iso uefi
 Arranca el ISO sin pantalla, espera el `login:` en la consola serie y consulta `/health` del Gateway por un
 puerto reenviado (`127.0.0.1:28789`). Sale con código distinto de 0 si algo falla.
 
+Instalador de punta a punta (instala en un disco virtual por la consola serie y luego arranca ese disco):
+
+```bash
+python3 iso/test-install.py build/openclaw-0.1.0-amd64.iso build/disk.img uefi   # o bios
+iso/test-boot.sh build/disk.img uefi                                               # o bios
+```
+
+Resultado verificado (QEMU TCG, sin KVM): ISO en BIOS y UEFI llega al login en ~70 s y `/health` responde
+`{"ok":true,"protocol":4}`; `openclaw-install` termina con 0 desde el live BIOS y UEFI, y el disco instalado arranca
+en BIOS y UEFI con el Gateway activo. Estructura comprobada con `xorriso -indev <iso> -toc` (`Rock_Ridge Joliet`)
+y `-report_el_torito plain` (imágenes BIOS y UEFI, MBR/GPT híbrido).
+
 ### Grabar en USB
 
 ```bash
