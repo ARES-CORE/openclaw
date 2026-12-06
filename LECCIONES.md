@@ -50,3 +50,9 @@
   vuelve a su modo nativo y ya no entiende opciones de mkisofs.
 - **Regla:** poner `-V -r -J -joliet-long` sin `--` y verificar con
   `xorriso -indev <iso> -toc` (debe decir `ISO offers: Rock_Ridge Joliet`) y `-report_el_torito plain`.
+
+## 10. Etiqueta FAT de la partición EFI
+- **Error:** `mkfs.vfat: Label can be no longer than 11 characters` al instalar a disco (`OPENCLAW-ESP`).
+- **Causa raíz:** las etiquetas de volumen FAT admiten como máximo 11 caracteres.
+- **Regla:** usar `OPENCLAWESP`; probar el instalador de punta a punta en QEMU contra un disco virtual,
+  no solo con `bash -n`.
