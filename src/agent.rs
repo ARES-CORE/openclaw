@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
 const BASE_SYSTEM_PROMPT: &str = "You are OpenClaw, a personal assistant that does real work on the user's computer. \
 Use the tools to inspect and change files and run commands; prefer doing the task over describing it. \
@@ -44,7 +44,12 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub fn new(config: Config, paths: &Paths, store: Store, model_override: Option<&str>) -> Result<Self> {
+    pub fn new(
+        config: Config,
+        paths: &Paths,
+        store: Store,
+        model_override: Option<&str>,
+    ) -> Result<Self> {
         let model_ref = model_override.unwrap_or(&config.agent.model).to_string();
         let provider = Provider::new(config.resolve_model(&model_ref)?)?;
         let workspace = config.workspace(paths);
@@ -76,7 +81,10 @@ impl Agent {
 
     fn system_prompt(&self) -> String {
         let mut prompt = BASE_SYSTEM_PROMPT.to_string();
-        prompt.push_str(&format!("\nWorkspace: {}", self.tool_ctx.workspace.display()));
+        prompt.push_str(&format!(
+            "\nWorkspace: {}",
+            self.tool_ctx.workspace.display()
+        ));
         if let Some(extra) = &self.config.agent.system_prompt {
             prompt.push_str("\n\n");
             prompt.push_str(extra);
@@ -147,21 +155,36 @@ impl Agent {
             for (id, name, input) in calls {
                 tool_calls += 1;
                 if let Some(tx) = &events {
-                    let _ = tx.send(AgentEvent::ToolStart { name: name.clone(), input: input.clone() });
+                    let _ = tx.send(AgentEvent::ToolStart {
+                        name: name.clone(),
+                        input: input.clone(),
+                    });
                 }
                 let outcome = tools::run(&name, &input, &self.tool_ctx).await;
                 let ok = outcome.is_ok();
                 if let Some(tx) = &events {
-                    let _ = tx.send(AgentEvent::ToolEnd { name: name.clone(), ok });
+                    let _ = tx.send(AgentEvent::ToolEnd {
+                        name: name.clone(),
+                        ok,
+                    });
                 }
                 let content = match outcome {
                     Ok(text) => text,
                     Err(error) => format!("error: {error:#}"),
                 };
-                results.push(Block::ToolResult { tool_use_id: id, content, is_error: !ok });
+                results.push(Block::ToolResult {
+                    tool_use_id: id,
+                    content,
+                    is_error: !ok,
+                });
             }
-            let results = Message { role: Role::User, content: results };
-            self.store.append(session_key, vec![results.clone()]).await?;
+            let results = Message {
+                role: Role::User,
+                content: results,
+            };
+            self.store
+                .append(session_key, vec![results.clone()])
+                .await?;
             history.push(results);
         }
 

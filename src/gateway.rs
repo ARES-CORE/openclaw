@@ -4,24 +4,24 @@
 
 use crate::agent::{Agent, AgentEvent};
 use crate::config::{AuthMode, Config};
-use anyhow::{bail, Context, Result};
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use anyhow::{Context, Result, bail};
 use axum::extract::State;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
 pub const PROTOCOL_VERSION: u64 = 4;
 const MAX_PREAUTH_PAYLOAD: usize = 64 * 1024;
@@ -107,7 +107,9 @@ pub fn check_bind(bind: &str, mode: AuthMode) -> Result<IpAddr> {
         .parse()
         .with_context(|| format!("gateway.bind `{bind}` is not an IP address"))?;
     if !ip.is_loopback() && mode == AuthMode::None {
-        bail!("refusing to bind {bind} with gateway.auth.mode = \"none\"; use token auth or bind 127.0.0.1");
+        bail!(
+            "refusing to bind {bind} with gateway.auth.mode = \"none\"; use token auth or bind 127.0.0.1"
+        );
     }
     Ok(ip)
 }
@@ -129,7 +131,9 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let term = async {
-        if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             signal.recv().await;
         }
     };
@@ -154,7 +158,11 @@ async fn root(
         Ok(upgrade) => upgrade
             .max_message_size(MAX_PAYLOAD)
             .on_upgrade(move |socket| connection(state, socket)),
-        Err(_) => (StatusCode::OK, "OpenClaw Gateway: connect with a WebSocket client.\n").into_response(),
+        Err(_) => (
+            StatusCode::OK,
+            "OpenClaw Gateway: connect with a WebSocket client.\n",
+        )
+            .into_response(),
     }
 }
 
@@ -181,7 +189,9 @@ struct Outbound {
 impl Outbound {
     fn event(&self, name: &str, payload: Value) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send(json!({ "type": "event", "event": name, "payload": payload, "seq": seq }));
+        let _ = self
+            .tx
+            .send(json!({ "type": "event", "event": name, "payload": payload, "seq": seq }));
     }
     fn send(&self, frame: Value) {
         let _ = self.tx.send(frame);
@@ -194,16 +204,26 @@ async fn connection(state: Arc<GatewayState>, socket: WebSocket) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
-            if sink.send(WsMessage::Text(frame.to_string().into())).await.is_err() {
+            if sink
+                .send(WsMessage::Text(frame.to_string().into()))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
         let _ = sink.close().await;
     });
-    let out = Arc::new(Outbound { tx, seq: AtomicU64::new(0) });
+    let out = Arc::new(Outbound {
+        tx,
+        seq: AtomicU64::new(0),
+    });
 
     let nonce = uuid::Uuid::new_v4().to_string();
-    out.event("connect.challenge", json!({ "nonce": nonce, "ts": now_ms() }));
+    out.event(
+        "connect.challenge",
+        json!({ "nonce": nonce, "ts": now_ms() }),
+    );
 
     // Handshake: the first frame must be a valid `connect` request.
     let first = tokio::time::timeout(CONNECT_TIMEOUT, stream.next()).await;
@@ -220,7 +240,13 @@ async fn connection(state: Arc<GatewayState>, socket: WebSocket) {
     let frame: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     let id = frame.get("id").cloned().unwrap_or(Value::Null);
     if frame["type"] != "req" || frame["method"] != "connect" {
-        out.send(response(&id, Err(error_body("INVALID_REQUEST", "first frame must be a connect request"))));
+        out.send(response(
+            &id,
+            Err(error_body(
+                "INVALID_REQUEST",
+                "first frame must be a connect request",
+            )),
+        ));
         drop(out);
         let _ = writer.await;
         return;
@@ -231,7 +257,10 @@ async fn connection(state: Arc<GatewayState>, socket: WebSocket) {
     if !(min..=max).contains(&PROTOCOL_VERSION) {
         out.send(response(
             &id,
-            Err(error_body("INVALID_REQUEST", format!("protocol {PROTOCOL_VERSION} is outside {min}..={max}"))),
+            Err(error_body(
+                "INVALID_REQUEST",
+                format!("protocol {PROTOCOL_VERSION} is outside {min}..={max}"),
+            )),
         ));
         drop(out);
         let _ = writer.await;
@@ -255,19 +284,33 @@ async fn connection(state: Arc<GatewayState>, socket: WebSocket) {
     }
     let role = params["role"].as_str().unwrap_or("operator");
     if role != "operator" {
-        out.send(response(&id, Err(error_body("FORBIDDEN", format!("role `{role}` is not supported by this gateway")))));
+        out.send(response(
+            &id,
+            Err(error_body(
+                "FORBIDDEN",
+                format!("role `{role}` is not supported by this gateway"),
+            )),
+        ));
         drop(out);
         let _ = writer.await;
         return;
     }
     let requested: Vec<String> = params["scopes"]
         .as_array()
-        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     let scopes: Vec<&str> = if requested.is_empty() {
         OPERATOR_SCOPES.to_vec()
     } else {
-        OPERATOR_SCOPES.iter().copied().filter(|s| requested.iter().any(|r| r == s)).collect()
+        OPERATOR_SCOPES
+            .iter()
+            .copied()
+            .filter(|s| requested.iter().any(|r| r == s))
+            .collect()
     };
     let scopes: Arc<Vec<String>> = Arc::new(scopes.iter().map(|s| s.to_string()).collect());
     out.send(response(
@@ -306,13 +349,22 @@ async fn connection(state: Arc<GatewayState>, socket: WebSocket) {
         let frame: Value = match serde_json::from_str(&text) {
             Ok(frame) => frame,
             Err(_) => {
-                out.send(response(&Value::Null, Err(error_body("INVALID_REQUEST", "frame is not JSON"))));
+                out.send(response(
+                    &Value::Null,
+                    Err(error_body("INVALID_REQUEST", "frame is not JSON")),
+                ));
                 continue;
             }
         };
         let id = frame.get("id").cloned().unwrap_or(Value::Null);
         if frame["type"] != "req" || !frame["method"].is_string() {
-            out.send(response(&id, Err(error_body("INVALID_REQUEST", "expected {type:\"req\", id, method, params}"))));
+            out.send(response(
+                &id,
+                Err(error_body(
+                    "INVALID_REQUEST",
+                    "expected {type:\"req\", id, method, params}",
+                )),
+            ));
             continue;
         }
         let state = state.clone();
@@ -399,11 +451,20 @@ async fn dispatch(
             spawn_chat_run(state.clone(), out.clone(), run_id.clone(), key, text);
             Ok(json!({ "runId": run_id, "status": "started" }))
         }
-        other => Err(error_body("INVALID_REQUEST", format!("unknown method `{other}`"))),
+        other => Err(error_body(
+            "INVALID_REQUEST",
+            format!("unknown method `{other}`"),
+        )),
     }
 }
 
-fn spawn_chat_run(state: Arc<GatewayState>, out: Arc<Outbound>, run_id: String, key: String, text: String) {
+fn spawn_chat_run(
+    state: Arc<GatewayState>,
+    out: Arc<Outbound>,
+    run_id: String,
+    key: String,
+    text: String,
+) {
     tokio::spawn(async move {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let forward_out = out.clone();
@@ -453,12 +514,19 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
         .map(str::trim)
 }
 
 fn http_error(status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": { "message": message.into(), "type": kind } }))).into_response()
+    (
+        status,
+        Json(json!({ "error": { "message": message.into(), "type": kind } })),
+    )
+        .into_response()
 }
 
 fn http_guard(state: &GatewayState, headers: &HeaderMap) -> Option<Response> {
@@ -470,7 +538,11 @@ fn http_guard(state: &GatewayState, headers: &HeaderMap) -> Option<Response> {
         ));
     }
     if !state.token_matches(bearer(headers)) {
-        return Some(http_error(StatusCode::UNAUTHORIZED, "unauthorized", "missing or wrong bearer token"));
+        return Some(http_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or wrong bearer token",
+        ));
     }
     None
 }
@@ -492,17 +564,25 @@ async fn chat_completions(
         return denied;
     }
     let Some(text) = body["messages"].as_array().and_then(|messages| {
-        messages.iter().rev().find(|m| m["role"] == "user").map(|m| match &m["content"] {
-            Value::String(s) => s.clone(),
-            Value::Array(parts) => parts
-                .iter()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join(""),
-            _ => String::new(),
-        })
+        messages
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .map(|m| match &m["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(""),
+                _ => String::new(),
+            })
     }) else {
-        return http_error(StatusCode::BAD_REQUEST, "invalid_request_error", "messages must contain a user message");
+        return http_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "messages must contain a user message",
+        );
     };
     // A stable session comes from the header or the OpenAI `user` field; otherwise each request is fresh.
     let session = headers
@@ -513,7 +593,9 @@ async fn chat_completions(
         .unwrap_or_else(|| format!("http:{}", uuid::Uuid::new_v4()));
     let outcome = match state.agent.run_turn(&session, &text, None).await {
         Ok(outcome) => outcome,
-        Err(error) => return http_error(StatusCode::BAD_GATEWAY, "api_error", format!("{error:#}")),
+        Err(error) => {
+            return http_error(StatusCode::BAD_GATEWAY, "api_error", format!("{error:#}"));
+        }
     };
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let created = now_ms() / 1000;

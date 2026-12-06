@@ -15,3 +15,13 @@
 - **Error:** `std::env::set_var` es `unsafe` en edición 2024.
 - **Causa raíz:** modificar el entorno con hilos activos es una carrera de datos.
 - **Regla:** cargar `.env` en `main` antes de crear el runtime de tokio.
+
+## 4. Un `rust-version` declarado sin probar es falso
+- **Error:** se declaró 1.85; las dependencias exigen 1.89.
+- **Causa raíz:** el valor se escribió por la edición 2024, no por compilar con esa versión.
+- **Regla:** fijar `rust-version` solo tras `cargo +<versión> test --locked`, y mantener el trabajo `msrv` en CI.
+
+## 5. `ring` quedó obsoleto en rustls
+- **Error:** clippy falló con `default_provider` obsoleto al cambiar a `ring` para simplificar la compilación estática.
+- **Causa raíz:** rustls marca `ring` obsoleto por no tener intercambio de claves post-cuántico; el problema real era la falta de `musl-gcc`.
+- **Regla:** mantener `aws-lc-rs` e instalar `musl-tools`; diagnosticar la herramienta que falta antes de cambiar dependencias.

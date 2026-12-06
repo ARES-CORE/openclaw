@@ -20,8 +20,9 @@ original se retiró completo del repositorio (queda en el historial de git). Sol
 | `src/doctor.rs` | Diagnóstico de solo lectura con el siguiente paso para cada problema |
 | `src/main.rs` | CLI `openclaw` |
 
-Dependencias (todas fijadas en `Cargo.lock`): tokio, axum, reqwest (rustls), serde/serde_json, json5,
-rusqlite (SQLite embebido), clap, uuid, subtle, futures-util, tracing, anyhow.
+Dependencias (todas fijadas en `Cargo.lock`): tokio, axum, reqwest (rustls con aws-lc-rs, intercambio de
+claves post-cuántico), serde/serde_json, json5, rusqlite (SQLite embebido), clap, uuid, subtle,
+futures-util, tracing, anyhow. Rust mínimo verificado: 1.89 (`rust-version`).
 
 ## 3. Archivos de estado
 
@@ -79,12 +80,25 @@ providers: { local: { kind: "openai", baseUrl: "http://127.0.0.1:8000/v1", apiKe
 - `exec` corre en el workspace con tiempo límite (`tools.execTimeoutSecs`) y mata el proceso al vencer.
 - Desactivar herramientas: `tools.deny: ["exec"]` (se ocultan al modelo y se rechazan si las pide).
 
-## 8. Verificación
+## 8. Verificación y CI
 
 ```bash
-cargo test            # 18 pruebas: unidades + punta a punta con modelo falso local y cliente WebSocket real
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked   # 18 pruebas: unidades + punta a punta con modelo falso local y cliente WebSocket real
 cargo build --release
 ```
+
+Binario estático (sin glibc; sirve en cualquier Linux x86_64, initramfs o ISO). Requiere `musl-tools`:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --locked --target x86_64-unknown-linux-musl
+```
+
+`.github/workflows/ci.yml` corre en cada PR y push a `main`, con actions fijadas por SHA y permisos de
+solo lectura: `check` (fmt, clippy, pruebas en Rust 1.97.0), `msrv` (pruebas en 1.89) y `static`
+(binario musl, comprueba que es estático, publica el binario y su sha256 como artefacto por 14 días).
 
 Las pruebas de punta a punta levantan un servidor de modelo falso (formatos Anthropic y OpenAI) que pide
 herramientas, y verifican el archivo escrito, el transcript, el handshake, la autenticación, `chat.send`,

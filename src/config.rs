@@ -2,7 +2,7 @@
 //! loads `.env` secrets without overriding the process environment, and resolves
 //! provider credentials.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -188,8 +188,9 @@ impl Config {
             Ok(text) => json5::from_str(&text)
                 .with_context(|| format!("invalid config in {}", paths.config_file.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error)
-                .with_context(|| format!("cannot read {}", paths.config_file.display())),
+            Err(error) => {
+                Err(error).with_context(|| format!("cannot read {}", paths.config_file.display()))
+            }
         }
     }
 
@@ -243,12 +244,36 @@ impl Config {
 
 fn builtin_provider(name: &str) -> Option<ProviderConfig> {
     let (kind, base, key) = match name {
-        "anthropic" => (ProviderKind::Anthropic, "https://api.anthropic.com", Some("ANTHROPIC_API_KEY")),
-        "openai" => (ProviderKind::Openai, "https://api.openai.com/v1", Some("OPENAI_API_KEY")),
-        "openrouter" => (ProviderKind::Openai, "https://openrouter.ai/api/v1", Some("OPENROUTER_API_KEY")),
-        "groq" => (ProviderKind::Openai, "https://api.groq.com/openai/v1", Some("GROQ_API_KEY")),
-        "deepseek" => (ProviderKind::Openai, "https://api.deepseek.com/v1", Some("DEEPSEEK_API_KEY")),
-        "mistral" => (ProviderKind::Openai, "https://api.mistral.ai/v1", Some("MISTRAL_API_KEY")),
+        "anthropic" => (
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            Some("ANTHROPIC_API_KEY"),
+        ),
+        "openai" => (
+            ProviderKind::Openai,
+            "https://api.openai.com/v1",
+            Some("OPENAI_API_KEY"),
+        ),
+        "openrouter" => (
+            ProviderKind::Openai,
+            "https://openrouter.ai/api/v1",
+            Some("OPENROUTER_API_KEY"),
+        ),
+        "groq" => (
+            ProviderKind::Openai,
+            "https://api.groq.com/openai/v1",
+            Some("GROQ_API_KEY"),
+        ),
+        "deepseek" => (
+            ProviderKind::Openai,
+            "https://api.deepseek.com/v1",
+            Some("DEEPSEEK_API_KEY"),
+        ),
+        "mistral" => (
+            ProviderKind::Openai,
+            "https://api.mistral.ai/v1",
+            Some("MISTRAL_API_KEY"),
+        ),
         "ollama" => (ProviderKind::Openai, "http://127.0.0.1:11434/v1", None),
         "lmstudio" => (ProviderKind::Openai, "http://127.0.0.1:1234/v1", None),
         _ => return None,

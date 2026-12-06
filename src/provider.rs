@@ -3,8 +3,8 @@
 
 use crate::config::{ProviderKind, ResolvedModel};
 use crate::message::{Block, Message, Role, ToolSpec, Usage};
-use anyhow::{anyhow, bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 pub struct CompletionRequest<'a> {
@@ -31,7 +31,11 @@ pub struct ProviderHttpError {
 
 impl std::fmt::Display for ProviderHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} returned HTTP {}: {}", self.provider, self.status, self.preview)
+        write!(
+            f,
+            "{} returned HTTP {}: {}",
+            self.provider, self.status, self.preview
+        )
     }
 }
 
@@ -63,7 +67,10 @@ impl Provider {
             bail!(
                 "no API key for provider `{}`: set {} in the shell or in ~/.openclaw/.env",
                 self.model.provider,
-                self.model.api_key_env.as_deref().unwrap_or("its key variable")
+                self.model
+                    .api_key_env
+                    .as_deref()
+                    .unwrap_or("its key variable")
             );
         }
         match self.model.kind {
@@ -85,7 +92,10 @@ impl Provider {
             .await
             .with_context(|| format!("cannot reach provider `{}`", self.model.provider))?;
         let status = response.status();
-        let text = response.text().await.context("provider response was cut off")?;
+        let text = response
+            .text()
+            .await
+            .context("provider response was cut off")?;
         if !status.is_success() {
             let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
             return Err(ProviderHttpError {
@@ -121,7 +131,11 @@ impl Provider {
         }
         let key = self.model.api_key.clone().unwrap_or_default();
         let value = self
-            .post(format!("{}/v1/messages", self.model.base_url), body, Some(("x-api-key", key)))
+            .post(
+                format!("{}/v1/messages", self.model.base_url),
+                body,
+                Some(("x-api-key", key)),
+            )
             .await?;
         let content: Vec<Block> = value
             .get("content")
@@ -136,8 +150,14 @@ impl Provider {
             output_tokens: value["usage"]["output_tokens"].as_u64().unwrap_or(0),
         };
         Ok(Completion {
-            message: Message { role: Role::Assistant, content },
-            stop_reason: value["stop_reason"].as_str().unwrap_or("end_turn").to_string(),
+            message: Message {
+                role: Role::Assistant,
+                content,
+            },
+            stop_reason: value["stop_reason"]
+                .as_str()
+                .unwrap_or("end_turn")
+                .to_string(),
             usage,
         })
     }
@@ -177,7 +197,11 @@ impl Provider {
             .clone()
             .map(|key| ("authorization", format!("Bearer {key}")));
         let value = self
-            .post(format!("{}/chat/completions", self.model.base_url), body, auth)
+            .post(
+                format!("{}/chat/completions", self.model.base_url),
+                body,
+                auth,
+            )
             .await?;
         let choice = value
             .get("choices")
@@ -187,7 +211,9 @@ impl Provider {
         let mut content = Vec::new();
         if let Some(text) = reply["content"].as_str() {
             if !text.is_empty() {
-                content.push(Block::Text { text: text.to_string() });
+                content.push(Block::Text {
+                    text: text.to_string(),
+                });
             }
         }
         if let Some(calls) = reply["tool_calls"].as_array() {
@@ -196,15 +222,26 @@ impl Provider {
                 let input = serde_json::from_str(raw).unwrap_or_else(|_| json!({ "_raw": raw }));
                 content.push(Block::ToolUse {
                     id: call["id"].as_str().unwrap_or_default().to_string(),
-                    name: call["function"]["name"].as_str().unwrap_or_default().to_string(),
+                    name: call["function"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
                     input,
                 });
             }
         }
         let finish = choice["finish_reason"].as_str().unwrap_or("stop");
         Ok(Completion {
-            message: Message { role: Role::Assistant, content },
-            stop_reason: if finish == "tool_calls" { "tool_use" } else { "end_turn" }.to_string(),
+            message: Message {
+                role: Role::Assistant,
+                content,
+            },
+            stop_reason: if finish == "tool_calls" {
+                "tool_use"
+            } else {
+                "end_turn"
+            }
+            .to_string(),
             usage: Usage {
                 input_tokens: value["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
                 output_tokens: value["usage"]["completion_tokens"].as_u64().unwrap_or(0),
@@ -240,7 +277,11 @@ fn openai_messages(message: &Message) -> Vec<Value> {
             for block in &message.content {
                 match block {
                     Block::Text { text: t } => text.push_str(t),
-                    Block::ToolResult { tool_use_id, content, .. } => out.push(json!({
+                    Block::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } => out.push(json!({
                         "role": "tool",
                         "tool_call_id": tool_use_id,
                         "content": content,

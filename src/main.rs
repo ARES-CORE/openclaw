@@ -10,7 +10,11 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 #[derive(Parser)]
-#[command(name = "openclaw", version, about = "OpenClaw: the AI that actually does things (Rust core)")]
+#[command(
+    name = "openclaw",
+    version,
+    about = "OpenClaw: the AI that actually does things (Rust core)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -132,7 +136,12 @@ fn print_events(mut rx: mpsc::UnboundedReceiver<AgentEvent>) -> tokio::task::Joi
 
 async fn run(cli: Cli, paths: Paths) -> Result<i32> {
     match cli.command {
-        Command::Agent { message, session, model, json } => {
+        Command::Agent {
+            message,
+            session,
+            model,
+            json,
+        } => {
             let agent = open_agent(&paths, model.as_deref())?;
             let (tx, rx) = mpsc::unbounded_channel();
             let printer = if json { None } else { Some(print_events(rx)) };
@@ -149,7 +158,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
         }
         Command::Chat { session, model } => {
             let agent = open_agent(&paths, model.as_deref())?;
-            eprintln!("openclaw chat · session `{session}` · {} · Ctrl-D to quit", agent.model_ref());
+            eprintln!(
+                "openclaw chat · session `{session}` · {} · Ctrl-D to quit",
+                agent.model_ref()
+            );
             let stdin = std::io::stdin();
             loop {
                 eprint!("> ");
@@ -172,11 +184,15 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
                 }
             }
         }
-        Command::Gateway { command: GatewayCommand::Token } => {
+        Command::Gateway {
+            command: GatewayCommand::Token,
+        } => {
             paths.ensure_state_dir()?;
             println!("{}", config::gateway_token(&paths)?);
         }
-        Command::Gateway { command: GatewayCommand::Run { port, bind } } => {
+        Command::Gateway {
+            command: GatewayCommand::Run { port, bind },
+        } => {
             paths.ensure_state_dir()?;
             let mut cfg = Config::load(&paths)?;
             if let Some(port) = port {
@@ -205,11 +221,17 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
                         println!("no sessions yet; start one with `openclaw agent -m \"hello\"`");
                     }
                     for s in sessions {
-                        println!("{}\t{} messages\tupdated {}", s.key, s.message_count, s.updated_at);
+                        println!(
+                            "{}\t{} messages\tupdated {}",
+                            s.key, s.message_count, s.updated_at
+                        );
                     }
                 }
                 SessionsCommand::History { key } => {
-                    println!("{}", serde_json::to_string_pretty(&store.history(&key).await?)?);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&store.history(&key).await?)?
+                    );
                 }
                 SessionsCommand::Reset { key } => {
                     if store.reset(&key).await? {
@@ -239,7 +261,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
                         &paths.env_file,
                         "# Provider keys (this file is private: mode 600)\n# ANTHROPIC_API_KEY=\n# OPENAI_API_KEY=\n",
                     )?;
-                    println!("wrote {} (mode 600): put your API keys there", paths.env_file.display());
+                    println!(
+                        "wrote {} (mode 600): put your API keys there",
+                        paths.env_file.display()
+                    );
                 }
             }
         },
@@ -250,7 +275,12 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
                 if !check.ok {
                     failed += 1;
                 }
-                println!("[{}] {}: {}", if check.ok { "ok" } else { "!!" }, check.name, check.detail);
+                println!(
+                    "[{}] {}: {}",
+                    if check.ok { "ok" } else { "!!" },
+                    check.name,
+                    check.detail
+                );
             }
             return Ok(if failed == 0 { 0 } else { 1 });
         }

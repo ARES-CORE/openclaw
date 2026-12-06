@@ -18,13 +18,18 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
         detail: if state_ok {
             paths.state_dir.display().to_string()
         } else {
-            format!("{} is missing; run `openclaw config init`", paths.state_dir.display())
+            format!(
+                "{} is missing; run `openclaw config init`",
+                paths.state_dir.display()
+            )
         },
     });
     #[cfg(unix)]
     if state_ok {
         use std::os::unix::fs::PermissionsExt;
-        let env_mode = std::fs::metadata(&paths.env_file).ok().map(|m| m.permissions().mode() & 0o777);
+        let env_mode = std::fs::metadata(&paths.env_file)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777);
         if let Some(mode) = env_mode {
             checks.push(Check {
                 name: ".env permissions",
@@ -32,7 +37,11 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
                 detail: if mode & 0o077 == 0 {
                     format!("{:o}", mode)
                 } else {
-                    format!("{:o} is readable by others; run `chmod 600 {}`", mode, paths.env_file.display())
+                    format!(
+                        "{:o} is readable by others; run `chmod 600 {}`",
+                        mode,
+                        paths.env_file.display()
+                    )
                 },
             });
         }
@@ -51,7 +60,11 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
             Some(config)
         }
         Err(error) => {
-            checks.push(Check { name: "config", ok: false, detail: format!("{error:#}") });
+            checks.push(Check {
+                name: "config",
+                ok: false,
+                detail: format!("{error:#}"),
+            });
             None
         }
     };
@@ -75,7 +88,11 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
                     },
                 });
             }
-            Err(error) => checks.push(Check { name: "model", ok: false, detail: format!("{error:#}") }),
+            Err(error) => checks.push(Check {
+                name: "model",
+                ok: false,
+                detail: format!("{error:#}"),
+            }),
         }
         let token_ok = config.gateway.auth.mode == AuthMode::None
             || std::env::var("OPENCLAW_GATEWAY_TOKEN").is_ok()
@@ -96,8 +113,16 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
             Err(error) => Err(format!("{error:#}")),
         };
         checks.push(match result {
-            Ok(status) => Check { name: "database", ok: status == "ok", detail: status },
-            Err(error) => Check { name: "database", ok: false, detail: error },
+            Ok(status) => Check {
+                name: "database",
+                ok: status == "ok",
+                detail: status,
+            },
+            Err(error) => Check {
+                name: "database",
+                ok: false,
+                detail: error,
+            },
         });
     }
     checks

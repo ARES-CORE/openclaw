@@ -2,8 +2,8 @@
 //! All database work runs on blocking threads so the async runtime never stalls.
 
 use crate::message::Message;
-use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -82,7 +82,9 @@ impl Store {
                  COMMIT;",
             )?;
         }
-        Ok(Self { conn: Arc::new(Mutex::new(conn)) })
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     async fn with<T, F>(&self, work: F) -> Result<T>
@@ -92,7 +94,9 @@ impl Store {
     {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+            let mut guard = conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
             work(&mut guard)
         })
         .await
@@ -105,7 +109,12 @@ impl Store {
         let key = key.to_string();
         let encoded: Vec<(String, String)> = messages
             .iter()
-            .map(|m| Ok((m.role.as_str().to_string(), serde_json::to_string(&m.content)?)))
+            .map(|m| {
+                Ok((
+                    m.role.as_str().to_string(),
+                    serde_json::to_string(&m.content)?,
+                ))
+            })
             .collect::<Result<_>>()?;
         self.with(move |conn| {
             let now = now_ms();
@@ -131,9 +140,8 @@ impl Store {
         validate_session_key(key)?;
         let key = key.to_string();
         self.with(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT role, content FROM messages WHERE session_key = ?1 ORDER BY id",
-            )?;
+            let mut stmt = conn
+                .prepare("SELECT role, content FROM messages WHERE session_key = ?1 ORDER BY id")?;
             let rows = stmt.query_map(params![key], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -141,7 +149,10 @@ impl Store {
             for row in rows {
                 let (role, content) = row?;
                 let role = serde_json::from_value(serde_json::Value::String(role))?;
-                out.push(Message { role, content: serde_json::from_str(&content)? });
+                out.push(Message {
+                    role,
+                    content: serde_json::from_str(&content)?,
+                });
             }
             Ok(out)
         })
@@ -172,8 +183,10 @@ impl Store {
     pub async fn reset(&self, key: &str) -> Result<bool> {
         validate_session_key(key)?;
         let key = key.to_string();
-        self.with(move |conn| Ok(conn.execute("DELETE FROM sessions WHERE key = ?1", params![key])? > 0))
-            .await
+        self.with(move |conn| {
+            Ok(conn.execute("DELETE FROM sessions WHERE key = ?1", params![key])? > 0)
+        })
+        .await
     }
 
     pub async fn integrity_check(&self) -> Result<String> {
@@ -195,8 +208,14 @@ mod tests {
     #[tokio::test]
     async fn append_history_list_reset() {
         let store = Store::open_in_memory().unwrap();
-        store.append("main", vec![Message::user_text("hi")]).await.unwrap();
-        store.append("main", vec![Message::user_text("again")]).await.unwrap();
+        store
+            .append("main", vec![Message::user_text("hi")])
+            .await
+            .unwrap();
+        store
+            .append("main", vec![Message::user_text("again")])
+            .await
+            .unwrap();
         let history = store.history("main").await.unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].text(), "again");
@@ -212,7 +231,11 @@ mod tests {
     async fn persists_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.sqlite");
-        Store::open(&path).unwrap().append("k", vec![Message::user_text("x")]).await.unwrap();
+        Store::open(&path)
+            .unwrap()
+            .append("k", vec![Message::user_text("x")])
+            .await
+            .unwrap();
         let reopened = Store::open(&path).unwrap();
         assert_eq!(reopened.history("k").await.unwrap().len(), 1);
         assert_eq!(reopened.integrity_check().await.unwrap(), "ok");

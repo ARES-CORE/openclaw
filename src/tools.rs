@@ -3,8 +3,8 @@
 //! refuse any path whose real location escapes it (symlinks included).
 
 use crate::message::ToolSpec;
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -130,7 +130,9 @@ fn real_location(path: &Path) -> Result<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
     while !existing.exists() {
-        let Some(name) = existing.file_name() else { break };
+        let Some(name) = existing.file_name() else {
+            break;
+        };
         rest.push(name.to_os_string());
         if !existing.pop() {
             break;
@@ -181,14 +183,29 @@ async fn read(input: &Value, ctx: &ToolContext) -> Result<String> {
     let mut bytes = Vec::new();
     file.take(MAX_READ_BYTES).read_to_end(&mut bytes).await?;
     let text = String::from_utf8(bytes).context("file is not UTF-8 text")?;
-    let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-    let limit = input.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+    let offset = input
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
     let mut out = String::new();
-    for (index, line) in text.lines().enumerate().skip(offset - 1).take(limit.unwrap_or(usize::MAX)) {
+    for (index, line) in text
+        .lines()
+        .enumerate()
+        .skip(offset - 1)
+        .take(limit.unwrap_or(usize::MAX))
+    {
         out.push_str(&format!("{:>6}\t{}\n", index + 1, line));
     }
     if meta.len() > MAX_READ_BYTES {
-        out.push_str(&format!("[truncated: file is {} bytes, showed the first {MAX_READ_BYTES}]\n", meta.len()));
+        out.push_str(&format!(
+            "[truncated: file is {} bytes, showed the first {MAX_READ_BYTES}]\n",
+            meta.len()
+        ));
     }
     if out.is_empty() {
         out.push_str("[empty]\n");
@@ -205,7 +222,11 @@ async fn write(input: &Value, ctx: &ToolContext) -> Result<String> {
     tokio::fs::write(&path, content)
         .await
         .with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(format!("wrote {} bytes to {}", content.len(), path.display()))
+    Ok(format!(
+        "wrote {} bytes to {}",
+        content.len(),
+        path.display()
+    ))
 }
 
 async fn edit(input: &Value, ctx: &ToolContext) -> Result<String> {
@@ -221,7 +242,10 @@ async fn edit(input: &Value, ctx: &ToolContext) -> Result<String> {
     match text.matches(old_text).count() {
         0 => bail!("old_text was not found in {}", path.display()),
         1 => {}
-        n => bail!("old_text occurs {n} times in {}; include more context", path.display()),
+        n => bail!(
+            "old_text occurs {n} times in {}; include more context",
+            path.display()
+        ),
     }
     tokio::fs::write(&path, text.replacen(old_text, new_text, 1)).await?;
     Ok(format!("edited {}", path.display()))
@@ -285,7 +309,10 @@ async fn exec(input: &Value, ctx: &ToolContext) -> Result<String> {
     let child = cmd.spawn().context("cannot start the shell")?;
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(result) => result?,
-        Err(_) => bail!("command timed out after {}s and was killed", timeout.as_secs()),
+        Err(_) => bail!(
+            "command timed out after {}s and was killed",
+            timeout.as_secs()
+        ),
     };
     let code = output
         .status
@@ -316,11 +343,28 @@ mod tests {
     async fn write_read_edit_ls_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path());
-        run("write", &json!({"path": "a/b.txt", "content": "hello\nworld\n"}), &ctx).await.unwrap();
-        let read = run("read", &json!({"path": "a/b.txt"}), &ctx).await.unwrap();
+        run(
+            "write",
+            &json!({"path": "a/b.txt", "content": "hello\nworld\n"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let read = run("read", &json!({"path": "a/b.txt"}), &ctx)
+            .await
+            .unwrap();
         assert!(read.contains("1\thello") && read.contains("2\tworld"));
-        run("edit", &json!({"path": "a/b.txt", "old_text": "world", "new_text": "claw"}), &ctx).await.unwrap();
-        assert_eq!(std::fs::read_to_string(dir.path().join("a/b.txt")).unwrap(), "hello\nclaw\n");
+        run(
+            "edit",
+            &json!({"path": "a/b.txt", "old_text": "world", "new_text": "claw"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a/b.txt")).unwrap(),
+            "hello\nclaw\n"
+        );
         assert_eq!(run("ls", &json!({}), &ctx).await.unwrap(), "a/");
     }
 
@@ -328,12 +372,28 @@ mod tests {
     async fn confinement_blocks_escapes_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path());
-        assert!(run("read", &json!({"path": "../../etc/passwd"}), &ctx).await.is_err());
-        assert!(run("write", &json!({"path": "/tmp/x-openclaw", "content": "x"}), &ctx).await.is_err());
+        assert!(
+            run("read", &json!({"path": "../../etc/passwd"}), &ctx)
+                .await
+                .is_err()
+        );
+        assert!(
+            run(
+                "write",
+                &json!({"path": "/tmp/x-openclaw", "content": "x"}),
+                &ctx
+            )
+            .await
+            .is_err()
+        );
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/etc", dir.path().join("link")).unwrap();
-            assert!(run("read", &json!({"path": "link/hostname"}), &ctx).await.is_err());
+            assert!(
+                run("read", &json!({"path": "link/hostname"}), &ctx)
+                    .await
+                    .is_err()
+            );
         }
     }
 
@@ -342,7 +402,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path());
         std::fs::write(dir.path().join("f"), "x x").unwrap();
-        let error = run("edit", &json!({"path": "f", "old_text": "x", "new_text": "y"}), &ctx).await.unwrap_err();
+        let error = run(
+            "edit",
+            &json!({"path": "f", "old_text": "x", "new_text": "y"}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("2 times"));
     }
 
@@ -351,9 +417,17 @@ mod tests {
     async fn exec_reports_exit_code_and_times_out() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path());
-        let out = run("exec", &json!({"command": "echo hi; exit 3"}), &ctx).await.unwrap();
+        let out = run("exec", &json!({"command": "echo hi; exit 3"}), &ctx)
+            .await
+            .unwrap();
         assert!(out.starts_with("exit code: 3") && out.contains("hi"));
-        let error = run("exec", &json!({"command": "sleep 5", "timeout_secs": 1}), &ctx).await.unwrap_err();
+        let error = run(
+            "exec",
+            &json!({"command": "sleep 5", "timeout_secs": 1}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("timed out"));
     }
 
@@ -363,6 +437,10 @@ mod tests {
         let mut ctx = ctx(dir.path());
         ctx.deny = vec!["exec".into()];
         assert!(specs(&ctx.deny).iter().all(|s| s.name != "exec"));
-        assert!(run("exec", &json!({"command": "true"}), &ctx).await.is_err());
+        assert!(
+            run("exec", &json!({"command": "true"}), &ctx)
+                .await
+                .is_err()
+        );
     }
 }

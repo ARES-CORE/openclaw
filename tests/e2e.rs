@@ -8,7 +8,7 @@ use openclaw::agent::Agent;
 use openclaw::config::{AuthMode, Config, Paths, ProviderConfig, ProviderKind};
 use openclaw::gateway::{self, GatewayState};
 use openclaw::store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -80,7 +80,11 @@ async fn setup(kind: ProviderKind) -> (tempfile::TempDir, Arc<Agent>, Config) {
     };
     config.providers.insert(
         "fake".into(),
-        ProviderConfig { kind, base_url: Some(base), api_key_env: Some("OPENCLAW_TEST_FAKE_KEY".into()) },
+        ProviderConfig {
+            kind,
+            base_url: Some(base),
+            api_key_env: Some("OPENCLAW_TEST_FAKE_KEY".into()),
+        },
     );
     // SAFETY: tests only set this fixed test-only variable to the same value.
     unsafe { std::env::set_var("OPENCLAW_TEST_FAKE_KEY", "test-key") };
@@ -94,11 +98,17 @@ async fn setup(kind: ProviderKind) -> (tempfile::TempDir, Arc<Agent>, Config) {
 #[tokio::test]
 async fn anthropic_tool_loop_writes_file_and_persists_transcript() {
     let (dir, agent, _) = setup(ProviderKind::Anthropic).await;
-    let outcome = agent.run_turn("main", "write hola to out.txt", None).await.unwrap();
+    let outcome = agent
+        .run_turn("main", "write hola to out.txt", None)
+        .await
+        .unwrap();
     assert_eq!(outcome.text, "done: file written");
     assert_eq!(outcome.tool_calls, 1);
     assert_eq!(outcome.usage.input_tokens, 30);
-    assert_eq!(std::fs::read_to_string(dir.path().join("workspace/out.txt")).unwrap(), "hola");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("workspace/out.txt")).unwrap(),
+        "hola"
+    );
     // user, assistant(tool_use), user(tool_result), assistant(final)
     assert_eq!(agent.store().history("main").await.unwrap().len(), 4);
 }
@@ -118,37 +128,48 @@ async fn gateway_ws_handshake_auth_and_chat_send() {
     let addr = spawn(gateway::router(state)).await;
 
     // Wrong token is refused with FORBIDDEN.
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await.unwrap();
-    let challenge: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .unwrap();
+    let challenge: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(challenge["event"], "connect.challenge");
     ws.send(WsMessage::text(json!({"type":"req","id":"1","method":"connect","params":{
         "minProtocol":4,"maxProtocol":4,"client":{"id":"test"},"role":"operator","auth":{"token":"nope"}}}).to_string()))
         .await
         .unwrap();
-    let denied: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let denied: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(denied["ok"], false);
     assert_eq!(denied["error"]["code"], "FORBIDDEN");
 
     // Right token: hello-ok, then chat.send streams a final chat event.
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .unwrap();
     let _challenge = ws.next().await.unwrap().unwrap();
     ws.send(WsMessage::text(json!({"type":"req","id":"1","method":"connect","params":{
         "minProtocol":4,"maxProtocol":4,"client":{"id":"test"},"role":"operator","auth":{"token":"secret-token"}}}).to_string()))
         .await
         .unwrap();
-    let hello: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let hello: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(hello["ok"], true, "{hello}");
     assert_eq!(hello["payload"]["type"], "hello-ok");
     assert_eq!(hello["payload"]["protocol"], 4);
 
-    ws.send(WsMessage::text(json!({"type":"req","id":"2","method":"chat.send","params":{
-        "sessionKey":"ws-session","message":"go","idempotencyKey":"run-1"}}).to_string()))
-        .await
-        .unwrap();
+    ws.send(WsMessage::text(
+        json!({"type":"req","id":"2","method":"chat.send","params":{
+        "sessionKey":"ws-session","message":"go","idempotencyKey":"run-1"}})
+        .to_string(),
+    ))
+    .await
+    .unwrap();
     let mut started = false;
     let mut tool_events = 0;
     let final_event = loop {
-        let frame: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        let frame: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
         if frame["type"] == "res" && frame["id"] == "2" {
             assert_eq!(frame["payload"]["status"], "started");
             started = true;
@@ -162,26 +183,39 @@ async fn gateway_ws_handshake_auth_and_chat_send() {
     assert_eq!(tool_events, 2);
     assert_eq!(final_event["payload"]["state"], "final");
     assert_eq!(final_event["payload"]["runId"], "run-1");
-    assert_eq!(final_event["payload"]["message"]["content"][0]["text"], "done: file written");
+    assert_eq!(
+        final_event["payload"]["message"]["content"][0]["text"],
+        "done: file written"
+    );
 
     // Duplicate idempotency key does not start a second run.
-    ws.send(WsMessage::text(json!({"type":"req","id":"3","method":"chat.send","params":{
-        "sessionKey":"ws-session","message":"go","idempotencyKey":"run-1"}}).to_string()))
-        .await
-        .unwrap();
-    let dup: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    ws.send(WsMessage::text(
+        json!({"type":"req","id":"3","method":"chat.send","params":{
+        "sessionKey":"ws-session","message":"go","idempotencyKey":"run-1"}})
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let dup: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(dup["payload"]["status"], "duplicate");
 
-    ws.send(WsMessage::text(json!({"type":"req","id":"4","method":"sessions.list","params":{}}).to_string()))
-        .await
-        .unwrap();
-    let list: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    ws.send(WsMessage::text(
+        json!({"type":"req","id":"4","method":"sessions.list","params":{}}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let list: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(list["payload"]["sessions"][0]["key"], "ws-session");
 
-    ws.send(WsMessage::text(json!({"type":"req","id":"5","method":"nope","params":{}}).to_string()))
-        .await
-        .unwrap();
-    let unknown: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    ws.send(WsMessage::text(
+        json!({"type":"req","id":"5","method":"nope","params":{}}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let unknown: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(unknown["error"]["code"], "INVALID_REQUEST");
 }
 
@@ -197,11 +231,27 @@ async fn gateway_http_chat_completions_requires_bearer() {
     let unauthorized = client.post(&url).json(&body).send().await.unwrap();
     assert_eq!(unauthorized.status(), 401);
 
-    let ok: Value = client.post(&url).bearer_auth("tok").json(&body).send().await.unwrap().json().await.unwrap();
+    let ok: Value = client
+        .post(&url)
+        .bearer_auth("tok")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(ok["choices"][0]["message"]["content"], "done: file written");
     assert_eq!(ok["object"], "chat.completion");
 
-    let health: Value = client.get(format!("http://{addr}/health")).send().await.unwrap().json().await.unwrap();
+    let health: Value = client
+        .get(format!("http://{addr}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(health["ok"], true);
 }
 
