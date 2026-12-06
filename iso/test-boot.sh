@@ -15,10 +15,16 @@ accel=(-accel tcg)
 [ -w /dev/kvm ] && accel=(-accel kvm -cpu host)
 firmware=()
 if [ "$mode" = uefi ]; then
-  code=$(ls /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd 2>/dev/null | head -1)
+  code="" vars_src=""
+  for suffix in _4M ""; do
+    if [ -f "/usr/share/OVMF/OVMF_CODE$suffix.fd" ] && [ -f "/usr/share/OVMF/OVMF_VARS$suffix.fd" ]; then
+      code=/usr/share/OVMF/OVMF_CODE$suffix.fd vars_src=/usr/share/OVMF/OVMF_VARS$suffix.fd
+      break
+    fi
+  done
   [ -n "$code" ] || { echo "OVMF not found: apt-get install ovmf" >&2; exit 1; }
   vars=$(mktemp)
-  cp "$(dirname "$code")/OVMF_VARS_4M.fd" "$vars" 2>/dev/null || cp "$(dirname "$code")/OVMF_VARS.fd" "$vars"
+  cp "$vars_src" "$vars"
   firmware=(-drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$vars")
 fi
 
@@ -28,7 +34,7 @@ qemu-system-x86_64 "${accel[@]}" -m 2048 -smp 2 "${firmware[@]}" \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:18789" -device virtio-net-pci,netdev=n0 \
   -display none -serial "file:$log" -monitor none &
 qemu=$!
-trap 'kill $qemu 2>/dev/null || true' EXIT
+trap 'kill $qemu 2>/dev/null || true; [ -n "${vars:-}" ] && rm -f "$vars"' EXIT
 
 start=$(date +%s)
 login=0
