@@ -1,0 +1,197 @@
+#!/bin/bash
+# Optional services of the OpenClaw system, each a Docker Compose project run by openclaw-app@<name>.service.
+#
+#   openclaw-apps list
+#   sudo openclaw-apps init <app>         copy the template and generate secrets once, without starting
+#   sudo openclaw-apps enable <app>       init, then start now and at every boot
+#   sudo openclaw-apps disable <app>      stop and do not start at boot (data is kept)
+#   sudo openclaw-apps status|logs <app>
+#   sudo openclaw-apps credentials <app>  print the generated logins
+#   sudo openclaw-apps purge <app>        stop and DELETE the app's data
+set -euo pipefail
+umask 077
+
+TEMPLATES=${OPENCLAW_APPS_TEMPLATES:-/usr/share/openclaw/apps}
+STATE=${OPENCLAW_APPS_STATE:-/var/lib/openclaw-apps}
+APPS=(engram invoiceninja supabase univer)
+
+die() { echo "error: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "ejecuta como root: sudo openclaw-apps $*"; }
+known() { local a; for a in "${APPS[@]}"; do [ "$a" = "$1" ] && return 0; done; die "app desconocida: $1 (${APPS[*]})"; }
+
+describe() {
+  case $1 in
+    engram) echo "4000|memoria (Engram)" ;;
+    invoiceninja) echo "8080|facturación (Invoice Ninja)" ;;
+    supabase) echo "8000|base de datos (Supabase: API y Studio; Postgres en 5432/6543)" ;;
+    univer) echo "8090|oficina (Univer: hojas y documentos)" ;;
+  esac
+}
+
+host_addr() {
+  local addr
+  addr=$(ip -4 -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  echo "${addr:-localhost}"
+}
+
+rand_hex() { openssl rand -hex "$1"; }
+rand_b64() { openssl rand -base64 "$1" | tr -d '\n'; }
+
+# Writes .env once; an existing .env (and so every secret) is never regenerated.
+generate_env() {
+  local app=$1 dir=$STATE/$1 host
+  host=$(host_addr)
+  [ -f "$dir/.env" ] && return 0
+  case $app in
+    engram)
+      cat > "$dir/.env" <<EOF
+SECRET_KEY_BASE=$(rand_b64 48)
+JWT_SECRET=$(rand_b64 48)
+ENCRYPTION_MASTER_KEY=$(rand_b64 32)
+POSTGRES_PASSWORD=$(rand_hex 24)
+PHX_HOST=$host,localhost
+PHX_SCHEME=http
+PHX_PORT=4000
+AUTH_PROVIDER=local
+ENGRAM_DEFAULT_REGISTRATION_MODE=invite_only
+KEY_PROVIDER=local
+EMBED_BACKEND=ollama
+EMBED_MODEL=nomic-embed-text
+EMBED_DIMS=768
+QDRANT_COLLECTION=obsidian_notes
+STORAGE_BACKEND=database
+EOF
+      ;;
+    invoiceninja)
+      local db_pass root_pass admin_pass
+      db_pass=$(rand_hex 24) root_pass=$(rand_hex 24) admin_pass=$(rand_hex 12)
+      cat > "$dir/.env" <<EOF
+APP_URL=http://$host:8080
+APP_KEY=base64:$(rand_b64 32)
+APP_ENV=production
+APP_DEBUG=false
+REQUIRE_HTTPS=false
+PDF_GENERATOR=snappdf
+TRUSTED_PROXIES=*
+CACHE_DRIVER=redis
+QUEUE_CONNECTION=redis
+SESSION_DRIVER=redis
+REDIS_HOST=redis
+REDIS_PASSWORD=null
+REDIS_PORT=6379
+FILESYSTEM_DISK=debian_docker
+DB_CONNECTION=mysql
+DB_HOST=mysql
+DB_PORT=3306
+DB_DATABASE=ninja
+DB_USERNAME=ninja
+DB_PASSWORD=$db_pass
+DB_ROOT_PASSWORD=$root_pass
+IN_USER_EMAIL=admin@openclaw.local
+IN_PASSWORD=$admin_pass
+MAIL_MAILER=log
+MAIL_FROM_ADDRESS=admin@openclaw.local
+MAIL_FROM_NAME=OpenClaw
+IS_DOCKER=true
+SCOUT_DRIVER=null
+EOF
+      ;;
+    supabase)
+      cp "$dir/env.template" "$dir/.env"
+      (cd "$dir" && sh utils/generate-keys.sh --update-env >/dev/null && rm -f .env.old)
+      sed -i \
+        -e "s|^SUPABASE_PUBLIC_URL=.*|SUPABASE_PUBLIC_URL=http://$host:8000|" \
+        -e "s|^API_EXTERNAL_URL=.*|API_EXTERNAL_URL=http://$host:8000/auth/v1|" \
+        -e "s|^SITE_URL=.*|SITE_URL=http://$host:3000|" \
+        "$dir/.env"
+      local key
+      for key in POSTGRES_PASSWORD JWT_SECRET ANON_KEY SERVICE_ROLE_KEY DASHBOARD_PASSWORD SECRET_KEY_BASE \
+                 VAULT_ENC_KEY PG_META_CRYPTO_KEY LOGFLARE_PUBLIC_ACCESS_TOKEN LOGFLARE_PRIVATE_ACCESS_TOKEN; do
+        grep -q "^$key=." "$dir/.env" || { rm -f "$dir/.env"; die "no se generó $key"; }
+      done
+      ;;
+    univer)
+      : > "$dir/.env"
+      ;;
+  esac
+  chmod 600 "$dir/.env"
+}
+
+prepare() {
+  local app=$1
+  [ -d "$STATE/$app" ] && return 0
+  install -d -m 0700 "$STATE"
+  cp -a "$TEMPLATES/$app" "$STATE/$app.new"
+  mv "$STATE/$app.new" "$STATE/$app"
+}
+
+cmd=${1:-list}
+app=${2:-}
+case $cmd in
+  list)
+    printf '%-13s %-6s %-9s %s\n' APP PUERTO ESTADO DESCRIPCION
+    for a in "${APPS[@]}"; do
+      IFS='|' read -r port desc <<<"$(describe "$a")"
+      state=$(systemctl is-active "openclaw-app@$a.service" 2>/dev/null || true)
+      printf '%-13s %-6s %-9s %s\n' "$a" "$port" "${state:-inactive}" "$desc"
+    done
+    ;;
+  init)
+    need_root "$@"; known "$app"
+    prepare "$app"
+    generate_env "$app"
+    echo "$STATE/$app"
+    ;;
+  enable)
+    need_root "$@"; known "$app"
+    if [ "$(findmnt -no FSTYPE /)" = overlay ]; then
+      echo "aviso: sistema live; las imágenes y los datos viven en RAM y se pierden al apagar." >&2
+    fi
+    systemctl enable --now docker.service >/dev/null
+    prepare "$app"
+    generate_env "$app"
+    systemctl enable "openclaw-app@$app.service" >/dev/null
+    echo "descargando y arrancando $app (la primera vez puede tardar varios minutos)..."
+    systemctl start "openclaw-app@$app.service"
+    IFS='|' read -r port desc <<<"$(describe "$app")"
+    echo "$desc activo: http://$(host_addr):$port"
+    echo "credenciales: sudo openclaw-apps credentials $app"
+    ;;
+  disable)
+    need_root "$@"; known "$app"
+    systemctl disable --now "openclaw-app@$app.service"
+    ;;
+  status)
+    need_root "$@"; known "$app"
+    systemctl --no-pager status "openclaw-app@$app.service" || true
+    if [ -d "$STATE/$app" ]; then (cd "$STATE/$app" && docker compose --env-file .env ps); fi
+    ;;
+  logs)
+    need_root "$@"; known "$app"
+    cd "$STATE/$app" && docker compose --env-file .env logs --tail 200
+    ;;
+  credentials)
+    need_root "$@"; known "$app"
+    [ -f "$STATE/$app/.env" ] || die "$app no está activada"
+    case $app in
+      engram) echo "La primera cuenta que se registre en http://$(host_addr):4000 queda como administradora." ;;
+      invoiceninja) grep -E '^(IN_USER_EMAIL|IN_PASSWORD)=' "$STATE/$app/.env" ;;
+      supabase) grep -E '^(DASHBOARD_USERNAME|DASHBOARD_PASSWORD|POSTGRES_PASSWORD|ANON_KEY|SERVICE_ROLE_KEY)=' "$STATE/$app/.env" ;;
+      univer) echo "Sin cuentas: los documentos se guardan en el navegador." ;;
+    esac
+    ;;
+  purge)
+    need_root "$@"; known "$app"
+    read -r -p "Se BORRARÁN los datos de $app. Escribe '$app' para confirmar: " answer
+    [ "$answer" = "$app" ] || die "cancelado"
+    systemctl disable --now "openclaw-app@$app.service" 2>/dev/null || true
+    if [ -d "$STATE/$app" ]; then
+      (cd "$STATE/$app" && docker compose --env-file .env down -v --remove-orphans)
+    fi
+    rm -rf "${STATE:?}/$app"
+    ;;
+  *)
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

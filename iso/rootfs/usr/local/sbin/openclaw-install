@@ -26,7 +26,7 @@ read -r -p "Usuario administrador: " admin
 [ "$admin" != openclaw ] || die "el usuario openclaw está reservado para el servicio"
 read -r -s -p "Contraseña: " pass1; echo
 read -r -s -p "Repite la contraseña: " pass2; echo
-[ -n "$pass1" ] && [ "$pass1" = "$pass2" ] || die "las contraseñas no coinciden o están vacías"
+if [ -z "$pass1" ] || [ "$pass1" != "$pass2" ]; then die "las contraseñas no coinciden o están vacías"; fi
 
 target=$(mktemp -d /run/openclaw-target.XXXXXX)
 cleanup() {

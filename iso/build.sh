@@ -31,8 +31,8 @@ log() { printf '\n==> %s\n' "$*"; }
 die() { echo "error: $*" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || die "run as root (debootstrap and chroot need it)"
-for tool in debootstrap mksquashfs grub-mkrescue xorriso dpkg-scanpackages mformat; do
-  command -v "$tool" >/dev/null || die "missing $tool: apt-get install debootstrap squashfs-tools grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dpkg-dev"
+for tool in debootstrap mksquashfs grub-mkrescue xorriso dpkg-scanpackages mformat npm; do
+  command -v "$tool" >/dev/null || die "missing $tool: apt-get install debootstrap squashfs-tools grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dpkg-dev npm"
 done
 file "$OPENCLAW_BIN" | grep -q 'static-pie linked\|statically linked' \
   || die "$OPENCLAW_BIN must be the static musl build (cargo build --release --target x86_64-unknown-linux-musl)"
@@ -93,6 +93,7 @@ packages=(
   iproute2 iputils-ping ca-certificates sudo less nano
   zstd util-linux gdisk dosfstools e2fsprogs squashfs-tools parted
   grub-pc-bin grub-efi-amd64-bin grub2-common grub-common
+  docker.io docker-compose-v2 git openssl
 )
 [ "$WITH_FIRMWARE" = 1 ] && packages+=(linux-firmware)
 in_root apt-get install -y -q --no-install-recommends "${packages[@]}"
@@ -100,10 +101,16 @@ in_root apt-get install -y -q --no-install-recommends "${packages[@]}"
 log "install OpenClaw"
 install -m 0755 "$OPENCLAW_BIN" "$rootfs/usr/local/bin/openclaw"
 cp -a "$here/rootfs/." "$rootfs/"
+# Optional apps: compose templates, started on demand with openclaw-apps.
+rm -rf "$here/apps/univer/web/dist"
+"$here/apps/stage.sh" "$rootfs/usr/share/openclaw/apps"
+chown -R root:root "$rootfs/usr/share/openclaw"
 install -d -m 0755 "$rootfs/usr/share/doc/openclaw"
 install -m 0644 "$repo_root/MANUAL.md" "$repo_root/LICENSE" "$rootfs/usr/share/doc/openclaw/"
 in_root useradd --system --home-dir /var/lib/openclaw --no-create-home --shell /usr/sbin/nologin openclaw
 in_root systemctl enable openclaw-gateway.service systemd-networkd.service systemd-resolved.service
+# Docker only runs once an app is enabled (openclaw-apps enable starts it).
+in_root systemctl disable docker.service docker.socket containerd.service
 ln -sf /run/systemd/resolve/stub-resolv.conf "$rootfs/etc/resolv.conf"
 echo openclaw > "$rootfs/etc/hostname"
 printf '127.0.0.1 localhost\n127.0.1.1 openclaw\n::1 localhost ip6-localhost ip6-loopback\n' > "$rootfs/etc/hosts"
@@ -133,6 +140,7 @@ cp "$rootfs"/var/cache/apt/archives/*.deb "$media/repo/"
 log "kernel and manifest"
 install -m 0644 "$rootfs"/boot/vmlinuz-* "$media/casper/vmlinuz"
 install -m 0644 "$rootfs"/boot/initrd.img-* "$media/casper/initrd"
+# shellcheck disable=SC2016  # dpkg-query expands ${Package}/${Version} itself
 in_root dpkg-query -W --showformat='${Package}\t${Version}\n' > "$media/casper/filesystem.manifest"
 
 log "trim the root filesystem"
@@ -154,7 +162,8 @@ mksquashfs "$rootfs" "$media/casper/filesystem.squashfs" -noappend -comp zstd -X
 log "boot files"
 install -m 0644 "$here/boot/grub.cfg" "$media/boot/grub/grub.cfg"
 echo "OpenClaw $VERSION $ARCH ($SUITE) $(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d)" > "$media/.disk/info"
-(cd "$media" && find . -type f ! -name sha256sums.txt -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > sha256sums.txt)
+(cd "$media" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$WORK/sha256sums.txt")
+mv "$WORK/sha256sums.txt" "$media/sha256sums.txt"
 
 log "ISO $OUT"
 # Extra arguments go to "xorriso -as mkisofs" (no "--": after it xorriso would read native commands).

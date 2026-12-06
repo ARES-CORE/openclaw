@@ -1,0 +1,74 @@
+# Engram (memory) — built from the owner's fork at a pinned commit.
+# Only port 4000 is published; Postgres, Qdrant and Ollama stay on the private network.
+name: engram
+services:
+  engram:
+    build:
+      context: https://github.com/sapplopez57-eng/engram.git#fef5dc2b7ff883aff9d1cae8f5ea9671dfc2af1a
+    image: openclaw/engram:fef5dc2
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://engram:${POSTGRES_PASSWORD}@postgres:5432/engram
+      QDRANT_URL: http://qdrant:6333
+      OLLAMA_URL: http://ollama:11434
+    ports:
+      - "4000:4000"
+    depends_on:
+      postgres: { condition: service_healthy }
+      qdrant: { condition: service_started }
+      ollama: { condition: service_healthy }
+      ollama-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4000/api/health || exit 1"]
+      start_period: 60s
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:18.4
+    environment:
+      POSTGRES_USER: engram
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: engram
+    volumes:
+      - pg_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U engram"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.17.1
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:0.40.19
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  ollama-init:
+    image: ollama/ollama:0.40.19
+    depends_on:
+      ollama: { condition: service_healthy }
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["ollama pull nomic-embed-text"]
+    restart: "no"
+
+volumes:
+  pg_data:
+  qdrant_data:
+  ollama_data:

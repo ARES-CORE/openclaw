@@ -211,3 +211,69 @@ sudo dd if=build/openclaw-0.1.0-amd64.iso of=/dev/sdX bs=4M conv=fsync status=pr
 
 El ISO no cambia nada del equipo hasta ejecutar `openclaw-install`. Para deshacer una instalación, reinstalar el
 disco con otro sistema. Para descartar la rama: `git branch -D ares/openclaw-iso` (y en el remoto, borrar la rama).
+
+## 13. Apps opcionales del sistema (memoria, facturación, base de datos, oficina)
+
+Cada app es un proyecto Docker Compose con versiones fijadas. El ISO trae las plantillas en
+`/usr/share/openclaw/apps`; no arranca ninguna hasta que se activa. Docker también queda apagado hasta entonces.
+
+| App | Qué es | Puerto | Origen |
+|---|---|---|---|
+| `engram` | Memoria (notas markdown con búsqueda semántica, MCP) | 4000 | Fork `sapplopez57-eng/engram` en el commit `fef5dc2b7ff8`, compilado en el equipo |
+| `invoiceninja` | Facturación | 8080 | Imagen `invoiceninja/invoiceninja-debian:5.14.1`, MySQL 8.4.13, Redis 8.6.9 |
+| `supabase` | Base de datos (Postgres 17, API REST, auth, storage, Studio) | 8000; Postgres 5432/6543 | Despliegue oficial de `supabase/supabase` copiado en `iso/apps/supabase` (ver `UPSTREAM.txt`) |
+| `univer` | Oficina: hoja de cálculo y documento en el navegador | 8090 | `@univerjs/presets` 1.6.2 compilado con Vite 8.4.1 en `iso/apps/univer/web` |
+
+### Uso
+
+```bash
+openclaw-apps list
+sudo openclaw-apps enable univer          # descarga, arranca y deja activa al reiniciar
+sudo openclaw-apps credentials supabase   # accesos generados
+sudo openclaw-apps status supabase
+sudo openclaw-apps logs engram
+sudo openclaw-apps disable invoiceninja   # para, conserva los datos
+sudo openclaw-apps purge invoiceninja     # para y BORRA los datos (pide escribir el nombre)
+```
+
+- `enable` copia la plantilla a `/var/lib/openclaw-apps/<app>` (700), genera los secretos una sola vez en `.env`
+  (600, con `openssl rand`; Supabase con su propio `utils/generate-keys.sh`) y activa
+  `openclaw-app@<app>.service`, que hace `docker compose up --wait` al arrancar y `down` al apagar.
+- `init` hace lo mismo sin arrancar nada (para revisar o ajustar la configuración antes).
+- Los secretos nunca se regeneran: perder `.env` de Engram (`ENCRYPTION_MASTER_KEY`) deja ilegibles sus notas
+  cifradas. Copia de seguridad: `/var/lib/openclaw-apps/`.
+- La primera activación necesita internet (imágenes y, en Engram, la compilación desde el fork: varios minutos).
+- Usar las apps tras instalar a disco: en el sistema live las imágenes y los datos viven en RAM.
+- Accesos: Engram → la primera cuenta registrada queda como administradora (registro por invitación después);
+  Invoice Ninja → usuario y contraseña generados; Supabase → Studio con usuario y contraseña generados, claves
+  `ANON_KEY` y `SERVICE_ROLE_KEY`; Univer → sin cuentas, guarda en el navegador.
+- Supabase sin servidor de correo: el registro de usuarios se confirma solo y el registro por teléfono está apagado.
+  Para enviar correo, poner `SMTP_*` en su `.env` y `sudo systemctl restart openclaw-app@supabase`.
+- RAM medida en reposo (2026-12-06, `docker stats`): Invoice Ninja ~1,1 GB; Supabase ~0,9 GB sin contar
+  funciones edge ni el pooler; Univer unos MB (solo nginx). Engram no se midió: añade Postgres, Qdrant y Ollama
+  con el modelo `nomic-embed-text`.
+
+### Probar
+
+```bash
+sudo iso/test-apps.sh                     # todas; o: sudo iso/test-apps.sh univer invoiceninja
+```
+
+Arranca cada app como lo hace el sistema (`openclaw-apps init` + `docker compose up --wait`), comprueba sus
+respuestas HTTP (web, login correcto e incorrecto, API con y sin clave, Studio con y sin clave, health) y la borra
+con sus datos. Las claves se pasan a `curl` por un archivo de configuración, nunca por argumentos.
+
+### CI
+
+`.github/workflows/iso.yml` (push a `main`, PR que toque `iso/`, `src/` o `Cargo.*`, o manual):
+
+- `iso`: compila el binario estático, construye el ISO, verifica Rock Ridge/Joliet y El Torito BIOS+UEFI, arranca
+  el live en BIOS y UEFI, instala a un disco virtual desde el live UEFI y arranca ese disco en UEFI y BIOS. Sube el
+  ISO y su `.sha256` como artefacto (7 días) y los registros de consola si algo falla.
+- `apps`: shellcheck, validación de los compose y `iso/test-apps.sh` con las cuatro apps (incluida la compilación
+  de Engram desde el fork).
+
+### Reversa
+
+`sudo openclaw-apps purge <app>` por app. Para quitar la capa entera del ISO: borrar `iso/apps`, `iso/test-apps.sh`,
+`openclaw-apps`, `openclaw-app@.service` y los paquetes `docker.io docker-compose-v2 git openssl` de `iso/build.sh`.

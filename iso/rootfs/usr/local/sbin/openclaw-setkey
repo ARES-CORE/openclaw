@@ -12,7 +12,9 @@ stty echo 2>/dev/null || true
 echo
 [ -n "$value" ] || { echo "vacío; nada cambió" >&2; exit 1; }
 tmp=$(mktemp /var/lib/openclaw/.env.XXXXXX)
-[ -f "$env_file" ] && grep -v "^${var}=" "$env_file" > "$tmp" || true
+if [ -f "$env_file" ]; then
+  grep -v "^${var}=" "$env_file" > "$tmp" || true   # grep exits 1 when no other line remains
+fi
 printf '%s=%s\n' "$var" "$value" >> "$tmp"
 chown openclaw:openclaw "$tmp"
 chmod 600 "$tmp"

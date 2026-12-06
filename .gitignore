@@ -4,3 +4,5 @@
 *.sqlite-wal
 *.sqlite-shm
 /build
+iso/apps/univer/web/node_modules/
+iso/apps/univer/web/dist/

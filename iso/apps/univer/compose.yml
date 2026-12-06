@@ -1,0 +1,10 @@
+# Office (Univer sheets + docs) — static build served by nginx on port 8090. Data stays in the browser.
+name: univer
+services:
+  web:
+    image: nginx:1.30.8-alpine
+    ports:
+      - "8090:80"
+    volumes:
+      - ./web:/usr/share/nginx/html:ro
+    restart: unless-stopped

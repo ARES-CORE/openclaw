@@ -56,3 +56,23 @@
 - **Causa raíz:** las etiquetas de volumen FAT admiten como máximo 11 caracteres.
 - **Regla:** usar `OPENCLAWESP`; probar el instalador de punta a punta en QEMU contra un disco virtual,
   no solo con `bash -n`.
+
+## 11. Compilar el fork de Engram en un entorno con red restringida
+- **Error:** `Could not resolve 'deb.debian.org'` dentro del `docker build` del fork.
+- **Causa raíz:** el entorno de desarrollo solo deja salir a hosts permitidos; Debian no lo está.
+- **Regla:** no rodear la restricción; la compilación del fork se verifica en el job `apps` del CI, que tiene
+  internet normal. Lo no ejecutado en local se declara como tal.
+
+## 12. Docker Hub limita descargas por IP
+- **Error:** `429 Too Many Requests` al bajar las imágenes de Supabase en paralelo.
+- **Causa raíz:** límite de descargas anónimas por IP compartida.
+- **Regla:** reintentar con `COMPOSE_PARALLEL_LIMIT=1` y espera; en el equipo final, un `docker login` evita el límite.
+
+## 13. Valores de ejemplo en plantillas de terceros
+- **Riesgo:** el `.env.example` de Supabase trae claves de demostración (JWT, contraseñas) públicas.
+- **Regla:** en el repo esas variables van vacías (`env.template`); `openclaw-apps` las genera al activar y
+  aborta si alguna queda vacía. Nada de valores de ejemplo que puedan acabar en producción.
+
+## 14. `bash -n` con varios archivos
+- **Error:** `bash -n a b c` solo comprueba `a`; los demás pasan como argumentos.
+- **Regla:** comprobar cada script en un bucle y sumar `shellcheck` (limpio incluso en nivel `info`).
