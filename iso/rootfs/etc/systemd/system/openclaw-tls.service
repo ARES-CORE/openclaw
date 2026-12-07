@@ -1,7 +1,6 @@
 [Unit]
-Description=OpenClaw Gateway TLS certificate (created once)
+Description=OpenClaw Gateway TLS certificate (created once, replaced if damaged)
 Before=nginx.service
-ConditionPathExists=!/var/lib/openclaw-tls/cert.pem
 
 [Service]
 Type=oneshot

@@ -1,19 +1,27 @@
 #!/bin/sh
-# Create the Gateway's TLS key and self-signed certificate once (ECDSA P-256, 10 years).
-# Clients pin it by the SHA-256 fingerprint that `openclaw-tls-cert --fingerprint` prints.
+# Create the Gateway's TLS key and self-signed certificate (ECDSA P-256, 10 years) and keep them valid:
+# an existing pair is reused only if the certificate parses and matches the key, so a pair left empty
+# or truncated by a power cut is replaced instead of keeping nginx down.
+# Clients pin the certificate by the SHA-256 fingerprint that `openclaw-tls-cert --fingerprint` prints.
 set -eu
 umask 077
 dir=/var/lib/openclaw-tls
 fingerprint() {
   openssl x509 -in "$dir/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2
 }
+valid_pair() {
+  [ -s "$dir/cert.pem" ] && [ -s "$dir/key.pem" ] || return 1
+  cert_pub=$(openssl x509 -in "$dir/cert.pem" -noout -pubkey 2>/dev/null) || return 1
+  key_pub=$(openssl pkey -in "$dir/key.pem" -pubout 2>/dev/null) || return 1
+  [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ]
+}
 if [ "${1:-}" = --fingerprint ]; then
-  [ -f "$dir/cert.pem" ] || { echo "sin certificado todavía" >&2; exit 1; }
+  valid_pair || { echo "sin certificado válido todavía" >&2; exit 1; }
   fingerprint
   exit 0
 fi
 install -d -m 0700 "$dir"
-if [ -s "$dir/cert.pem" ] && [ -s "$dir/key.pem" ]; then
+if valid_pair; then
   exit 0
 fi
 host=$(cat /etc/hostname 2>/dev/null || echo openclaw)
@@ -24,7 +32,10 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
   -addext "extendedKeyUsage=serverAuth" 2>/dev/null
 chmod 600 "$tmp/key.pem"
 chmod 644 "$tmp/cert.pem"
+# Data on disk before the names point at it, then the directory entries themselves.
+sync "$tmp/key.pem" "$tmp/cert.pem"
 mv "$tmp/key.pem" "$dir/key.pem"
 mv "$tmp/cert.pem" "$dir/cert.pem"
 rmdir "$tmp"
+sync "$dir"
 echo "certificado TLS creado; huella SHA-256: $(fingerprint)"
