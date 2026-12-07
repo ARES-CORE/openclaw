@@ -98,5 +98,24 @@ if [[ $gw_sandbox == *"NoNewPrivileges=yes"* ]] && [[ $gw_sandbox == *"ProtectSy
 else
   fail gateway-unit "$gw_sandbox"
 fi
+tg=$(systemctl show -p UnitFileState -p ActiveState -p ProtectSystem -p NoNewPrivileges openclaw-telegram.service | xargs)
+# Without a token the unit is skipped by its ExecCondition: enabled, hardened, never "failed".
+if [[ $tg == *"UnitFileState=enabled"* ]] && [[ $tg == *"NoNewPrivileges=yes"* ]] \
+   && [[ $tg == *"ProtectSystem=strict"* ]] && [[ $tg != *"ActiveState=failed"* ]]; then
+  pass telegram-unit "$tg"
+else
+  fail telegram-unit "$tg"
+fi
+# MCP servers start through the same launcher as exec: the state directory (Gateway token, .env)
+# must be out of their reach while the system directories stay readable.
+mcp_dir=$(as_openclaw mktemp -d /tmp/openclaw-mcp-check.XXXXXX)
+mcp_out=$(as_openclaw /usr/local/bin/openclaw __sandbox-run --cwd "$mcp_dir" -- /bin/sh -c \
+  'head -c1 /etc/hostname >/dev/null && echo sys-ok; cat /var/lib/openclaw/gateway.token >/dev/null 2>&1 && echo token-read' 2>&1)
+rm -rf "$mcp_dir"
+if [[ $mcp_out == *sys-ok* ]] && [[ $mcp_out != *token-read* ]] && [[ $mcp_out != *"not enforced"* ]]; then
+  pass mcp-sandbox "servidor MCP confinado: sistema legible, token del Gateway fuera de alcance"
+else
+  fail mcp-sandbox "$(echo "$mcp_out" | xargs)"
+fi
 
 if [ "$failed" -eq 0 ]; then echo "OPENCLAW-SELFTEST: PASS"; else echo "OPENCLAW-SELFTEST: FAIL ($failed)"; fi

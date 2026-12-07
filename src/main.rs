@@ -64,6 +64,9 @@ enum Command {
         #[arg(long)]
         fix: bool,
     },
+    /// Run the agent as a Telegram bot (token in .env as TELEGRAM_BOT_TOKEN; chats allowed in
+    /// telegram.allowedChatIds).
+    Telegram,
     /// List or run the agent's tools directly (no model involved).
     Tools {
         #[command(subcommand)]
@@ -119,6 +122,10 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(openclaw::sandbox::SANDBOX_ARG) {
         openclaw::sandbox::launcher_main(&args[1..])?;
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some(openclaw::sandbox::RUN_ARG) {
+        openclaw::sandbox::run_main(&args[1..])?;
         return Ok(());
     }
     let cli = Cli::parse();
@@ -332,14 +339,31 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
                 }
             }
         },
+        Command::Telegram => {
+            let cfg = Config::load(&paths)?;
+            let agent = Arc::new(open_agent(&paths, None)?);
+            openclaw::telegram::run(agent, cfg.telegram).await?;
+        }
         Command::Tools { command } => {
             let cfg = Config::load(&paths)?;
             let workspace = cfg.workspace(&paths);
-            let ctx = openclaw::tools::ToolContext::from_config(&cfg, workspace);
+            let ctx = openclaw::tools::ToolContext::from_config(&cfg, workspace.clone());
+            let launcher = if cfg.tools.sandbox_exec {
+                std::env::current_exe().ok()
+            } else {
+                None
+            };
+            let mcp = openclaw::mcp::Mcp::new(&cfg.mcp, workspace, launcher);
+            let mcp_denied = |name: &str| cfg.tools.deny.iter().any(|d| d == name);
             match command {
                 ToolsCommand::List => {
                     for spec in openclaw::tools::specs(&ctx) {
                         println!("{}", spec.name);
+                    }
+                    for spec in mcp.specs().await {
+                        if !mcp_denied(&spec.name) {
+                            println!("{}", spec.name);
+                        }
                     }
                 }
                 ToolsCommand::Call { name, input } => {
@@ -349,7 +373,18 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
                     std::fs::create_dir_all(&ctx.workspace).with_context(|| {
                         format!("cannot create workspace {}", ctx.workspace.display())
                     })?;
-                    match openclaw::tools::run(&name, &input, &ctx).await {
+                    let result = if name.starts_with(openclaw::mcp::PREFIX) {
+                        if mcp_denied(&name) {
+                            Err(anyhow::anyhow!("tool `{name}` is disabled by tools.deny"))
+                        } else {
+                            // Starts the server and loads its tools first.
+                            mcp.specs().await;
+                            mcp.call(&name, &input).await
+                        }
+                    } else {
+                        openclaw::tools::run(&name, &input, &ctx).await
+                    };
+                    match result {
                         Ok(output) => println!("{output}"),
                         Err(error) => {
                             eprintln!("error: {error:#}");

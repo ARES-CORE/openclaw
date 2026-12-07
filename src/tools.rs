@@ -54,15 +54,15 @@ pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
         .into_iter()
         .chain(apps::specs(&ctx.apps))
         .chain(crate::web::specs(&ctx.apps.access_dir))
-        .filter(|spec| !ctx.deny.iter().any(|name| name == spec.name))
+        .filter(|spec| !ctx.deny.iter().any(|name| *name == spec.name))
         .collect()
 }
 
 fn all_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
-            name: "read",
-            description: "Read a UTF-8 text file. Returns numbered lines. Paths are relative to the workspace.",
+            name: "read".into(),
+            description: "Read a UTF-8 text file. Returns numbered lines. Paths are relative to the workspace.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -74,8 +74,8 @@ fn all_specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "write",
-            description: "Create or overwrite a file with the given content, creating parent directories.",
+            name: "write".into(),
+            description: "Create or overwrite a file with the given content, creating parent directories.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
@@ -83,8 +83,8 @@ fn all_specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "edit",
-            description: "Replace one exact, unique occurrence of old_text with new_text in a file.",
+            name: "edit".into(),
+            description: "Replace one exact, unique occurrence of old_text with new_text in a file.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -96,16 +96,16 @@ fn all_specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "ls",
-            description: "List a directory (default: the workspace root). Directories end with '/'.",
+            name: "ls".into(),
+            description: "List a directory (default: the workspace root). Directories end with '/'.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": { "path": { "type": "string" } }
             }),
         },
         ToolSpec {
-            name: "exec",
-            description: "Run a shell command in the workspace and return its exit code, stdout and stderr.",
+            name: "exec".into(),
+            description: "Run a shell command in the workspace and return its exit code, stdout and stderr.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
