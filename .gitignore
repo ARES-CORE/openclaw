@@ -8,3 +8,4 @@ iso/apps/univer/web/node_modules/
 iso/apps/univer/web/dist/
 __pycache__/
 zeus-report-*.md
+.aiteam/

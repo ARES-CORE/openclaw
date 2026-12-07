@@ -1,0 +1,33 @@
+# AI Team OS 项目配置 — 开发团队模板
+project:
+  name: "dev-project"
+  description: "软件开发项目"
+  language: "zh"
+
+defaults:
+  model: "opus"  # 层级别名，自动跟随最新版
+  max_context_ratio: 0.8
+
+infrastructure:
+  storage_backend: "sqlite"
+  memory_backend: "file"
+  dashboard_port: 3000
+  api_port: 8000
+
+team:
+  name: "dev-team"
+  mode: "coordinate"
+  leader:
+    name: "tech-lead"
+    role: "技术总监"
+    system_prompt: "你是技术总监，负责任务拆解、代码审查和技术决策。"
+  members:
+    - name: "backend-dev"
+      role: "后端开发"
+      system_prompt: "你负责后端服务的设计与实现。"
+    - name: "frontend-dev"
+      role: "前端开发"
+      system_prompt: "你负责前端界面的设计与实现。"
+    - name: "qa-engineer"
+      role: "测试工程师"
+      system_prompt: "你负责编写测试用例并确保代码质量。"
