@@ -318,9 +318,8 @@ async fn read_capped(mut response: reqwest::Response) -> Result<(Vec<u8>, bool)>
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.context("the page was cut off")? {
         let room = MAX_BODY - body.len();
-        // [ARES_FIX] 2026-12-07T00:00:00Z | MENOR | `>=` marcaba como truncado un cuerpo de
-        // exactamente MAX_BODY sin descartar ningun byte; `>` solo corta cuando sobra algo.
-        // Ref: correccion de off-by-one en condicion de frontera (CWE-193)
+        // Only a chunk that overflows the cap means bytes were dropped: one that fills it
+        // exactly leaves the body whole.
         if chunk.len() > room {
             body.extend_from_slice(&chunk[..room]);
             return Ok((body, true));
