@@ -1,0 +1,18 @@
+# Web search (SearXNG) for the agent's `web_search` tool. Only 127.0.0.1:18888 is published: no LAN front.
+# The secret key comes from .env (SEARXNG_SECRET); settings.yml turns on the JSON API the agent reads.
+name: searxng
+services:
+  searxng:
+    image: searxng/searxng:2026.12.3-44427d4a8@sha256:86536739a79dcc0dfd2d5be129b241333ed0a3134cf393959957ab4f3b3c065d
+    env_file: .env
+    environment:
+      SEARXNG_BASE_URL: http://127.0.0.1:18888/
+      # IPv4 inside the container: the default `::` fails where IPv6 is off.
+      GRANIAN_HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:18888:8080"
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
+    restart: unless-stopped

@@ -12,7 +12,7 @@ if [ ! -f "$here/univer/web/dist/index.html" ]; then
 fi
 
 install -d -m 0755 "$dest"
-for app in engram invoiceninja supabase; do
+for app in engram invoiceninja ollama searxng supabase; do
   rm -rf "${dest:?}/$app"
   cp -a "$here/$app" "$dest/"
 done

@@ -3,7 +3,7 @@
 # to /run/openclaw-apps.sock to one instance of this script (openclaw-apps-broker@.service, root).
 # It reads a single request line and accepts only:
 #   list
-#   status|enable|disable <engram|invoiceninja|supabase|univer>
+#   status|enable|disable <engram|invoiceninja|ollama|searxng|supabase|univer>
 #   doctor | repair                  (openclaw-system-doctor check | repair)
 # Never purge, credentials, logs, grant or anything else. The reply is the command's output followed
 # by a last line "openclaw-apps-exit: <code>".
@@ -26,7 +26,7 @@ elif [[ $line == doctor ]]; then
   cmd=$DOCTOR_CMD args=(check)
 elif [[ $line == repair ]]; then
   cmd=$DOCTOR_CMD args=(repair)
-elif [[ $line =~ ^(status|enable|disable)\ (engram|invoiceninja|supabase|univer)$ ]]; then
+elif [[ $line =~ ^(status|enable|disable)\ (engram|invoiceninja|ollama|searxng|supabase|univer)$ ]]; then
   args=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
 else
   refuse "petición no permitida"

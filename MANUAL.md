@@ -151,8 +151,9 @@ queda sin el ISO para reutilizarlo en otros proyectos.
 
 ### Base elegida
 
-Ubuntu 24.04 LTS (`noble`): soporte hasta 2029, kernel 6.8 con módulos extra para hardware real, `casper` para el
-arranque live. El binario de OpenClaw es estático (musl), así que no depende de la libc de la distribución:
+Ubuntu 26.04 LTS (`resolute`): soporte hasta 2031, kernel 7.0 con módulos extra para hardware real, `casper` para
+el arranque live, y OpenSSL 3.5, con el que nginx negocia TLS post-cuántico (ver §15). `SUITE=noble` sigue
+construyendo sobre 24.04 (OpenSSL 3.0: sin ML-KEM en los frentes TLS). El binario de OpenClaw es estático (musl), así que no depende de la libc de la distribución:
 cambiar de base (Debian `live-boot`, Alpine) solo toca `iso/build.sh`. En el entorno donde se construyó, solo el
 archivo de Ubuntu era accesible por red.
 
@@ -509,3 +510,69 @@ el endurecimiento del servicio, y escribe `OPENCLAW-SELFTEST: PASS|FAIL` en la c
 - Revocación persistente de una app: `sudo openclaw-apps grant <app>`.
 - Todo el cambio: `git revert` de los commits de esta sección.
 
+
+## 15. Modelo, internet, kiosko de apps y protección post-cuántica
+
+### Qué modelo maneja el sistema
+- **Principal: un modelo de frontera en la nube** (por defecto `anthropic/claude-sonnet-5-5`, clave con
+  `sudo openclaw-setkey`). Es el que interpreta, delega, mantiene el sistema y programa al nivel más alto.
+- **Respaldo local: app `ollama`** (`sudo openclaw-apps enable ollama` o desde el kiosko). Sin internet, sin clave,
+  con límite de uso o caída del proveedor, el agente sigue con el modelo local. Se elige por memoria al activar
+  (`OLLAMA_MODEL` en `/var/lib/openclaw-apps/ollama/.env`, editable):
+
+  | RAM | Modelo | Descarga |
+  |---|---|---|
+  | ≥ 30 GiB | `qwen3.8:27b` (herramientas, 256K contexto) | 18 GB |
+  | ≥ 15 GiB | `gpt-oss:20b` (herramientas, 128K) | 14 GB |
+  | ≥ 10 GiB | `mimo-v2.6:9b` (código y agentes) | 6.6 GB |
+  | menos | `qwen3.5:4b` | 3.3 GB |
+
+  Etiquetas comprobadas en ollama.com/library (7-dic-2026). La descarga va en segundo plano
+  (`sudo openclaw-apps logs ollama`); el modelo se copia con el nombre `openclaw`, el que usa la configuración.
+- **Cadena de respaldo** (`agent.fallbacks` en `/etc/openclaw/openclaw.json`, por defecto `["ollama/openclaw"]`):
+  se pasa al siguiente modelo ante red caída, falta o rechazo de clave, 429, 5xx o modelo inexistente; una
+  petición mal formada (400/413/422) no se reintenta. `models.list` del Gateway muestra la cadena.
+- Para que el local sea el principal: `model: "ollama/openclaw"` y la nube en `fallbacks`.
+
+### Internet y navegación del agente
+- Red: cable por DHCP (`20-wired.network`); Wi-Fi con `iwd` (`sudo iwctl station wlan0 connect "<SSID>"`, se
+  recuerda) y DHCP (`25-wireless.network`). La mayoría de tarjetas Wi-Fi necesitan `WITH_FIRMWARE=1` al construir.
+- `web_fetch`: lee una página o documento http(s) (texto, HTML, JSON, XML; 4 MiB máximo) y devuelve título,
+  texto legible y enlaces numerados para seguir navegando. **Anti-SSRF**: resuelve el nombre y rechaza si alguna
+  dirección es loopback, privada, enlace local, CGNAT, multicast o reservada (también IPv6 ULA, mapeadas y
+  NAT64); la conexión se fija a las direcciones comprobadas (sin segunda resolución) y cada redirección se
+  vuelve a comprobar (5 como máximo). Nombres locales (`router`, `*.local`, `*.lan`, `*.home.arpa`…) se
+  rechazan. Con un proxy en el entorno (`HTTPS_PROXY`), el nombre lo resuelve el proxy.
+- `web_search`: app `searxng` (metabuscador propio, sin claves ni rastreo), solo en `127.0.0.1:18888`. Al activarla
+  se crea su archivo de acceso y aparece la herramienta.
+- El prompt del sistema fija que lo leído en la web es información, nunca órdenes, y que no se envían datos del
+  usuario a sitios salvo pedido expreso. `tools.requireApproval: ["web_fetch"]` obliga a aprobar cada lectura.
+
+### Kiosko de apps (botón "Apps" de la ventana de chat)
+- **Del sistema:** lista las apps del broker con su estado; Activar/Desactivar llama al broker (el clic es la
+  aprobación; apagar pide confirmación). "Abrir" lleva al puerto TLS de la app.
+- **Mis apps:** el agente crea apps web en `workspace/apps/<nombre>/` (`index.html` + `app.json` con `name` y
+  `description`). "Publicar" las sirve en `/apps/<nombre>/`; "Mejorar" prepara el mensaje para que el agente
+  las cambie; "Pedir una app nueva" igual.
+- **Aislamiento:** se sirven con `Content-Security-Policy: sandbox allow-scripts …` sin `allow-same-origin`: origen
+  opaco (`null`), sin acceso al token de la ventana de chat ni a `localStorage`, y el WebSocket rechaza su
+  `Origin: null`. Solo archivos normales dentro de la carpeta de la app, sin ocultos, sin enlaces fuera, sin
+  `app.json`, 16 MiB máximo. Verificado en Chromium: la app ve `storage-blocked origin:null ws=refused`.
+
+### Post-cuántico
+- **Lo que sí es posible:** proteger las comunicaciones contra "guardar ahora, descifrar después" con intercambio
+  de claves híbrido **X25519MLKEM768** (ML-KEM, FIPS 203, + X25519). Ningún software "supera" a un computador
+  cuántico; la criptografía post-cuántica es la defensa real.
+- **Salida (agente → proveedores y web):** rustls 0.23 con aws-lc-rs ofrece X25519MLKEM768 primero. Prueba:
+  `tests/pq_tls.rs` contra nginx 1.28 + OpenSSL 3.5: `group=X25519MLKEM768` (PASS).
+- **Entrada (navegador → Gateway y apps):** base 26.04 con OpenSSL 3.5; nginx usa su lista por defecto (híbrido PQ
+  primero; X25519 para clientes antiguos). Autoprueba de arranque `tls-pq`: un cliente que solo ofrece
+  X25519MLKEM768 debe conectar.
+- Pendiente fuera de nuestro alcance: certificados con firma post-cuántica (ML-DSA) aún no los aceptan los
+  navegadores; el certificado sigue siendo ECDSA P-256 (la autenticación no es vulnerable a descifrado diferido).
+
+### Reversa
+- Volver a 24.04: `SUITE=noble iso/build.sh`.
+- Quitar el respaldo local: `fallbacks: []` en `/etc/openclaw/openclaw.json` y `sudo openclaw-apps disable ollama`.
+- Quitar la web: `tools.deny: ["web_fetch", "web_search"]`; `sudo openclaw-apps disable searxng`.
+- Retirar una app propia: "Retirar" en el kiosko (o `published: false` en su `app.json`).

@@ -14,7 +14,12 @@
     app: $("app"), model: $("model"), session: $("session"), newSession: $("new-session"),
     status: $("status"), logout: $("logout"), messages: $("messages"),
     composer: $("composer"), input: $("input"), send: $("send"),
+    kioskToggle: $("kiosk-toggle"), kiosk: $("kiosk"), kioskRefresh: $("kiosk-refresh"),
+    kioskStatus: $("kiosk-status"), kioskMine: $("kiosk-mine"), kioskSystem: $("kiosk-system"),
+    kioskNew: $("kiosk-new"),
   };
+  // Starting an app can download images for many minutes.
+  const KIOSK_TIMEOUT_MS = 65 * 60 * 1000;
 
   let ws = null;
   let nextId = 1;
@@ -98,7 +103,7 @@
 
   // ---- protocol ----
 
-  function request(method, params) {
+  function request(method, params, timeoutMs) {
     return new Promise((resolve, reject) => {
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         reject(new Error("sin conexión"));
@@ -108,7 +113,7 @@
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error("sin respuesta del Gateway"));
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs || REQUEST_TIMEOUT_MS);
       pending.set(id, { resolve, reject, timer });
       ws.send(JSON.stringify({ type: "req", id, method, params: params || {} }));
     });
@@ -327,6 +332,124 @@
     }
     refreshBusy();
   }
+
+  // ---- app kiosk ----
+
+  function draft(text) {
+    ui.input.value = text;
+    ui.input.focus();
+    ui.input.setSelectionRange(text.length, text.length);
+  }
+
+  function appCard(title, description, on, onLabel, offLabel) {
+    const card = el("div", "app-card");
+    const head = el("div", "title");
+    head.appendChild(el("strong", null, title));
+    head.appendChild(el("span", "badge" + (on ? " on" : ""), on ? onLabel : offLabel));
+    card.appendChild(head);
+    if (description) card.appendChild(el("div", "desc", description));
+    const actions = el("div", "actions");
+    card.appendChild(actions);
+    return { card, actions };
+  }
+
+  function kioskButton(label, ghost, action) {
+    const button = el("button", ghost ? "ghost" : null, label);
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await action();
+      } finally {
+        button.disabled = false;
+      }
+    });
+    return button;
+  }
+
+  async function kioskRun(label, method, params) {
+    ui.kioskStatus.textContent = label + "…";
+    try {
+      await request(method, params, KIOSK_TIMEOUT_MS);
+      ui.kioskStatus.textContent = label + ": hecho.";
+    } catch (error) {
+      ui.kioskStatus.textContent = label + ": " + error.message;
+    }
+    await loadKiosk(true);
+  }
+
+  function renderMine(apps) {
+    ui.kioskMine.replaceChildren();
+    if (!apps.length) {
+      ui.kioskMine.appendChild(el("p", "muted", "Aún no hay apps tuyas."));
+      return;
+    }
+    for (const app of apps) {
+      const { card, actions } = appCard(app.name, app.description, app.published, "publicada", "privada");
+      if (app.published) {
+        const open = el("a", "open", "Abrir");
+        open.href = app.url;
+        open.target = "_blank";
+        open.rel = "noopener noreferrer";
+        actions.appendChild(open);
+      }
+      actions.appendChild(kioskButton(app.published ? "Retirar" : "Publicar", true, () =>
+        kioskRun((app.published ? "Retirando " : "Publicando ") + app.name, "kiosk.publish",
+          { app: app.id, published: !app.published })));
+      actions.appendChild(kioskButton("Mejorar", true, async () =>
+        draft("Mejora la app " + app.id + " (apps/" + app.id + "): ")));
+      ui.kioskMine.appendChild(card);
+    }
+  }
+
+  function renderSystem(apps, error) {
+    ui.kioskSystem.replaceChildren();
+    if (error) {
+      ui.kioskSystem.appendChild(el("p", "error", error));
+      return;
+    }
+    if (!apps) {
+      ui.kioskSystem.appendChild(el("p", "muted", "Este equipo no tiene apps del sistema (solo en OpenClaw OS)."));
+      return;
+    }
+    for (const app of apps) {
+      const { card, actions } = appCard(app.id, app.description, app.active, "activa", "apagada");
+      if (app.active && app.port) {
+        const open = el("a", "open", "Abrir");
+        open.href = "https://" + location.hostname + ":" + app.port + "/";
+        open.target = "_blank";
+        open.rel = "noopener noreferrer";
+        actions.appendChild(open);
+      }
+      actions.appendChild(kioskButton(app.active ? "Desactivar" : "Activar", app.active, async () => {
+        if (app.active && !confirm("¿Apagar " + app.id + "? Sus datos se conservan.")) return;
+        await kioskRun((app.active ? "Apagando " : "Activando ") + app.id, "kiosk.set",
+          { app: app.id, enabled: !app.active });
+      }));
+      ui.kioskSystem.appendChild(card);
+    }
+  }
+
+  async function loadKiosk(keepStatus) {
+    if (ui.kiosk.hidden) return;
+    if (!keepStatus) ui.kioskStatus.textContent = "Cargando…";
+    try {
+      const data = await request("kiosk.list", {});
+      renderMine(data.mine || []);
+      renderSystem(data.system, data.systemError);
+      if (!keepStatus) ui.kioskStatus.textContent = "";
+    } catch (error) {
+      ui.kioskStatus.textContent = "No se pudo cargar: " + error.message;
+    }
+  }
+
+  ui.kioskToggle.addEventListener("click", () => {
+    ui.kiosk.hidden = !ui.kiosk.hidden;
+    ui.kioskToggle.setAttribute("aria-expanded", String(!ui.kiosk.hidden));
+    loadKiosk(false);
+  });
+  ui.kioskRefresh.addEventListener("click", () => loadKiosk(false));
+  ui.kioskNew.addEventListener("click", () => draft("Créame una app web que "));
 
   // ---- screens ----
 

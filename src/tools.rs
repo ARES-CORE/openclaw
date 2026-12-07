@@ -1,5 +1,6 @@
 //! Built-in agent tools: `read`, `write`, `edit`, `ls`, and `exec`, plus the system app tools
-//! (`apps`, `supabase`, `invoiceninja`, `engram`; see `crate::apps`).
+//! (`apps`, `supabase`, `invoiceninja`, `engram`; see `crate::apps`) and internet access
+//! (`web_fetch`, `web_search`; see `crate::web`).
 //! File tools resolve paths against the workspace and, when confinement is on,
 //! refuse any path whose real location escapes it (symlinks included).
 
@@ -52,6 +53,7 @@ pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
     all_specs()
         .into_iter()
         .chain(apps::specs(&ctx.apps))
+        .chain(crate::web::specs(&ctx.apps.access_dir))
         .filter(|spec| !ctx.deny.iter().any(|name| name == spec.name))
         .collect()
 }
@@ -128,6 +130,9 @@ pub async fn run(name: &str, input: &Value, ctx: &ToolContext) -> Result<String>
         "ls" => list(input, ctx).await,
         "exec" => exec(input, ctx).await,
         other if apps::handles(other) => apps::run(other, input, &ctx.apps).await,
+        other if crate::web::handles(other) => {
+            crate::web::run(other, input, &ctx.apps.access_dir).await
+        }
         other => bail!("unknown tool `{other}`"),
     }
 }

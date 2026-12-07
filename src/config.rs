@@ -24,6 +24,9 @@ pub struct Config {
 pub struct AgentConfig {
     /// `provider/model`, e.g. `anthropic/claude-sonnet-5-5` or `ollama/llama3.3`.
     pub model: String,
+    /// Models tried in order when the primary one cannot answer (unreachable, rate limited,
+    /// overloaded, key missing or rejected), e.g. `["ollama/qwen3.8:27b"]` for a local model.
+    pub fallbacks: Vec<String>,
     pub system_prompt: Option<String>,
     /// Working directory for tools. Defaults to `<state>/workspace`.
     pub workspace: Option<PathBuf>,
@@ -37,6 +40,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             model: DEFAULT_MODEL.to_string(),
+            fallbacks: Vec::new(),
             system_prompt: None,
             workspace: None,
             max_turns: 24,
@@ -462,6 +466,8 @@ pub const STARTER_CONFIG: &str = r#"// OpenClaw (Rust) configuration. JSON5: com
 {
   agent: {
     model: "anthropic/claude-sonnet-5-5",
+    // Tried in order when the model above cannot answer, e.g. a local model:
+    // fallbacks: ["ollama/qwen3.8:27b"],
     maxTurns: 24,
     maxTokens: 8192,
     // workspace: "/home/me/work",

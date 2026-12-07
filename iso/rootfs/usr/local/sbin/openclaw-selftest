@@ -37,6 +37,11 @@ csp=$(curl -s --insecure --noproxy '*' --max-time 5 -o /dev/null -D - https://12
   | sed -n 's/^content-security-policy: //Ip')
 if [[ $csp == *"script-src 'self'"* ]]; then pass chat "ventana servida con CSP"; else fail chat "sin CSP: $csp"; fi
 
+# Post-quantum TLS: a client offering only the hybrid ML-KEM group must still connect.
+group=$(openssl s_client -connect 127.0.0.1:18789 -groups X25519MLKEM768 -brief </dev/null 2>&1 \
+  | sed -n 's/.*[Nn]egotiated.*group: *//p' | head -n 1)
+if [ "$group" = X25519MLKEM768 ]; then pass tls-pq "TLS 1.3 con X25519MLKEM768"; else fail tls-pq "grupo: ${group:-ninguno}"; fi
+
 # Whole-system doctor, as root and through the broker as the openclaw user (what the agent uses).
 doctor=$(/usr/local/sbin/openclaw-system-doctor check 2>&1)
 if grep -q '^fail ' <<<"$doctor"; then fail doctor "$(grep '^fail ' <<<"$doctor" | xargs)"; else pass doctor "sin fallos"; fi

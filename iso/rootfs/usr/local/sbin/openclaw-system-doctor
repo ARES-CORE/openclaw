@@ -16,7 +16,7 @@ OPENCLAW_STATE=${OPENCLAW_STATE_DIR:-/var/lib/openclaw}
 APPS_STATE=${OPENCLAW_APPS_STATE:-/var/lib/openclaw-apps}
 ACCESS=${OPENCLAW_ACCESS_DIR:-/var/lib/openclaw-access}
 NGINX=/etc/nginx
-APPS=(engram invoiceninja supabase univer)
+APPS=(engram invoiceninja ollama searxng supabase univer)
 CORE=(openclaw-gateway.service nginx.service openclaw-tls.service systemd-networkd.service
       systemd-resolved.service openclaw-apps-broker.socket openclaw-firewall.service)
 # Units the repair may restart when they failed; any other failed unit is only reported.

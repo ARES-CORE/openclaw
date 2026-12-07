@@ -194,3 +194,31 @@
 - **Regla:** todo comando del modelo corre con entorno vacío salvo una lista, Landlock limitado al workspace,
   grupo de procesos propio (se mata el grupo) y salida acotada; y cambiar el sistema exige aprobación del usuario
   en la ventana de chat. Se prueba con el binario real que el token queda fuera de alcance.
+
+## 30. Un buscador que arranca "sano" pero no escucha
+- **Error:** SearXNG quedaba "Healthy" y no respondía: el servidor intentaba escuchar en `::` y el host no tenía
+  IPv6 en Docker.
+- **Causa raíz:** la imagen no trae healthcheck y su escucha por defecto asume IPv6.
+- **Regla:** fijar la dirección de escucha (`GRANIAN_HOST=0.0.0.0`) y verificar la app con una petición real a su
+  API, no con el estado del contenedor.
+
+## 31. Anti-SSRF que se rompe detrás de un proxy
+- **Error:** `web_fetch` resolvía DNS antes de conectar y fallaba en redes que solo salen por proxy.
+- **Causa raíz:** se asumió DNS directo siempre.
+- **Regla:** con conexión directa, resolver, comprobar y fijar las direcciones; con proxy del entorno, rechazar IP
+  literales no públicas y nombres locales y dejar la resolución al proxy.
+
+## 32. Contenido generado servido en el mismo origen que el token
+- **Error potencial:** servir las apps que crea el agente en el mismo origen que la ventana de chat permitiría a
+  su JavaScript leer el token de `sessionStorage`.
+- **Causa raíz:** mismo puerto y host = mismo origen.
+- **Regla:** todo contenido generado se sirve con `CSP: sandbox` sin `allow-same-origin` (origen opaco) y el
+  Gateway rechaza `Origin: null`; se prueba en un navegador real.
+
+## 33. Cambiar de versión de la distribución con nombres de paquete fijos
+- **Error:** el build sobre 26.04 falló: `linux-modules-extra-*` ya no existe.
+- **Causa raíz:** Ubuntu 26.04 movió los controladores extra a `linux-modules-*`; el script daba por hecho el
+  nombre de 24.04. Además, el `debootstrap` del host no tenía guion para la versión nueva.
+- **Regla:** al subir de versión, comprobar cada paquete contra el índice de la versión destino antes de
+  construir, y resolver por existencia (`apt-cache show`) los nombres que cambian; usar el guion `gutsy` de
+  debootstrap cuando falte el de la versión.

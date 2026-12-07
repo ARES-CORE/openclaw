@@ -38,6 +38,8 @@ input, textarea, select {
 .card p { margin: 0; color: var(--muted); }
 
 .app { display: grid; grid-template-rows: auto 1fr auto; height: 100%; }
+.main { display: flex; min-height: 0; }
+.main .messages { flex: 1; }
 .bar { display: flex; align-items: center; gap: 0.6rem; padding: 0.6rem 1rem; background: var(--panel);
   border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .spacer { flex: 1; }
@@ -68,3 +70,24 @@ input, textarea, select {
 .composer { display: flex; gap: 0.6rem; padding: 0.75rem 1rem; border-top: 1px solid var(--line);
   background: var(--panel); }
 .composer textarea { flex: 1; resize: vertical; min-height: 2.8rem; max-height: 40vh; }
+
+.kiosk { width: min(380px, 100%); overflow-y: auto; border-left: 1px solid var(--line); background: var(--panel);
+  padding: 0.75rem 1rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.kiosk-head { display: flex; align-items: center; justify-content: space-between; }
+.kiosk h2 { margin: 0; font-size: 1.1rem; }
+.kiosk h3 { margin: 0.6rem 0 0; font-size: 0.95rem; }
+.kiosk p { margin: 0; font-size: 0.85em; }
+.kiosk-list { display: grid; gap: 0.5rem; }
+.app-card { border: 1px solid var(--line); border-radius: 10px; padding: 0.6rem 0.7rem; display: grid; gap: 0.35rem;
+  background: var(--bg); }
+.app-card .title { display: flex; align-items: center; gap: 0.5rem; }
+.app-card .desc { color: var(--muted); font-size: 0.85em; }
+.app-card .actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+.app-card .actions button, .app-card .actions a { padding: 0.35rem 0.7rem; font-size: 0.85em; }
+.app-card a.open { background: var(--accent); color: var(--accent-text); border-radius: 8px; text-decoration: none; }
+.badge { font-size: 0.75em; border-radius: 999px; padding: 0.1rem 0.5rem; border: 1px solid var(--line); color: var(--muted); }
+.badge.on { color: var(--ok); border-color: var(--ok); }
+@media (max-width: 760px) {
+  .main { flex-direction: column; }
+  .kiosk { width: 100%; border-left: 0; border-top: 1px solid var(--line); max-height: 50vh; }
+}

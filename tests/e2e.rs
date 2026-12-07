@@ -410,3 +410,148 @@ async fn gateway_asks_before_a_change_and_respects_the_answer() {
     };
     assert_eq!(unknown["ok"], false);
 }
+
+#[tokio::test]
+async fn falls_back_to_the_next_model_when_the_primary_cannot_answer() {
+    let down = spawn(Router::new().route(
+        "/v1/messages",
+        post(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "overloaded") }),
+    ))
+    .await;
+    let (dir, agent, _) = setup_with(ProviderKind::Anthropic, |config| {
+        config.providers.insert(
+            "down".into(),
+            ProviderConfig {
+                kind: ProviderKind::Anthropic,
+                base_url: Some(format!("http://{down}")),
+                api_key_env: Some("OPENCLAW_TEST_FAKE_KEY".into()),
+            },
+        );
+        config.agent.model = "down/primary".into();
+        config.agent.fallbacks = vec!["fake/model-1".into()];
+    })
+    .await;
+    assert_eq!(agent.model_refs(), ["down/primary", "fake/model-1"]);
+    let outcome = agent
+        .run_turn("main", "write hola to out.txt", None, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.text, "done: file written");
+    assert!(dir.path().join("workspace/out.txt").exists());
+
+    // A request the provider calls malformed is not retried elsewhere; with no fallback the
+    // provider's own error comes back.
+    let bad = spawn(Router::new().route(
+        "/v1/messages",
+        post(|| async { (axum::http::StatusCode::BAD_REQUEST, "bad request") }),
+    ))
+    .await;
+    let (_dir, agent, _) = setup_with(ProviderKind::Anthropic, |config| {
+        config.providers.insert(
+            "bad".into(),
+            ProviderConfig {
+                kind: ProviderKind::Anthropic,
+                base_url: Some(format!("http://{bad}")),
+                api_key_env: Some("OPENCLAW_TEST_FAKE_KEY".into()),
+            },
+        );
+        config.agent.model = "bad/primary".into();
+        config.agent.fallbacks = vec!["fake/model-1".into()];
+    })
+    .await;
+    let error = agent.run_turn("main", "hi", None, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("HTTP 400"), "{error:#}");
+}
+
+#[tokio::test]
+async fn kiosk_publishes_user_apps_as_sandboxed_documents() {
+    let (dir, agent, config) = setup(ProviderKind::Anthropic).await;
+    let app = dir.path().join("workspace/apps/notas");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("index.html"),
+        "<h1>Notas</h1><script src=main.js></script>",
+    )
+    .unwrap();
+    std::fs::write(app.join("main.js"), "1").unwrap();
+    std::fs::write(
+        app.join("app.json"),
+        r#"{"name":"Notas","description":"apuntes"}"#,
+    )
+    .unwrap();
+    let token = "k".repeat(40);
+    let state = GatewayState::new(agent, &config, Some(token.clone()));
+    let addr = spawn(gateway::router(state)).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let get = |path: &str| client.get(format!("http://{addr}{path}")).send();
+
+    // Not published yet: nothing is served.
+    assert_eq!(get("/apps/notas/").await.unwrap().status(), 404);
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .unwrap();
+    let _challenge = ws.next().await.unwrap().unwrap();
+    let mut call = async |id: &str, method: &str, params: Value| {
+        ws.send(WsMessage::text(
+            json!({"type":"req","id":id,"method":method,"params":params}).to_string(),
+        ))
+        .await
+        .unwrap();
+        next_json(&mut ws).await
+    };
+    let hello = call(
+        "1",
+        "connect",
+        json!({"minProtocol":4,"maxProtocol":4,"role":"operator","auth":{"token":token}}),
+    )
+    .await;
+    assert_eq!(hello["ok"], true);
+    let list = call("2", "kiosk.list", json!({})).await;
+    assert_eq!(list["payload"]["system"], Value::Null, "no broker here");
+    assert_eq!(list["payload"]["mine"][0]["id"], "notas");
+    assert_eq!(list["payload"]["mine"][0]["published"], false);
+    let published = call(
+        "3",
+        "kiosk.publish",
+        json!({"app":"notas","published":true}),
+    )
+    .await;
+    assert_eq!(published["ok"], true);
+    let bad = call("4", "kiosk.publish", json!({"app":"../x","published":true})).await;
+    assert_eq!(bad["ok"], false);
+    let unknown = call("5", "kiosk.set", json!({"app":"nope","enabled":true})).await;
+    assert_eq!(unknown["ok"], false);
+
+    let page = get("/apps/notas/").await.unwrap();
+    assert_eq!(page.status(), 200);
+    let csp = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.starts_with("sandbox allow-scripts") && !csp.contains("allow-same-origin"));
+    assert!(page.text().await.unwrap().contains("Notas"));
+    let script = get("/apps/notas/main.js").await.unwrap();
+    assert!(
+        script.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+    assert_eq!(get("/apps/notas").await.unwrap().status(), 308);
+    for blocked in [
+        "/apps/notas/app.json",
+        "/apps/notas/%2e%2e/%2e%2e/x",
+        "/apps/NOTAS/",
+    ] {
+        assert_eq!(get(blocked).await.unwrap().status(), 404, "{blocked}");
+    }
+
+    // A sandboxed page's requests say `Origin: null`: the control socket refuses them.
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut sandboxed = format!("ws://{addr}/").into_client_request().unwrap();
+    sandboxed
+        .headers_mut()
+        .insert("Origin", "null".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(sandboxed).await.is_err());
+}

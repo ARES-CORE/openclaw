@@ -24,16 +24,21 @@ STATE=${OPENCLAW_APPS_STATE:-/var/lib/openclaw-apps}
 ACCESS=${OPENCLAW_ACCESS_DIR:-/var/lib/openclaw-access}
 ACCESS_GROUP=${OPENCLAW_ACCESS_GROUP:-openclaw}
 NGINX=/etc/nginx
-APPS=(engram invoiceninja supabase univer)
+APPS=(engram invoiceninja ollama searxng supabase univer)
+# Apps only OpenClaw uses: published on loopback, with no TLS front for the LAN.
+LOCAL_ONLY=(ollama searxng)
 
 die() { echo "error: $*" >&2; exit 1; }
 need_root() { [ "$(id -u)" = 0 ] || die "ejecuta como root: sudo openclaw-apps $*"; }
 known() { local a; for a in "${APPS[@]}"; do [ "$a" = "$1" ] && return 0; done; die "app desconocida: $1 (${APPS[*]})"; }
+local_only() { local a; for a in "${LOCAL_ONLY[@]}"; do [ "$a" = "$1" ] && return 0; done; return 1; }
 
 describe() {
   case $1 in
     engram) echo "4000|memoria (Engram)" ;;
     invoiceninja) echo "8080|facturación (Invoice Ninja)" ;;
+    ollama) echo "-|modelo local (Ollama): respaldo del agente sin internet" ;;
+    searxng) echo "-|buscador web del agente (SearXNG)" ;;
     supabase) echo "8000|base de datos (Supabase: API y Studio; Postgres TLS en 5432/6543)" ;;
     univer) echo "8090|oficina (Univer: hojas y documentos)" ;;
   esac
@@ -234,8 +239,26 @@ grant() {
     invoiceninja) grant_invoiceninja ;;
     engram) grant_engram ;;
     univer) return 0 ;;  # no server-side API: documents live in the browser
+    ollama) return 0 ;;  # the Gateway reaches it as the `ollama` provider (config agent.fallbacks)
+    searxng)
+      wait_api 'http://127.0.0.1:18888/search?q=openclaw&format=json' ''
+      [ "$HTTP" = 200 ] || die "searxng no respondió a la API JSON (HTTP $HTTP)"
+      HEADERS='{}' write_access searxng http://127.0.0.1:18888
+      ;;
   esac
   echo "OpenClaw tiene acceso a $1"
+}
+
+# Local model sized to this machine's memory (GiB of RAM): the weights must fit with room for the
+# system. Tags checked on ollama.com/library; OLLAMA_MODEL in .env can name any other.
+local_model() {
+  local gib
+  gib=$(awk '/^MemTotal:/{print int($2 / 1048576)}' /proc/meminfo)
+  if [ "$gib" -ge 30 ]; then echo qwen3.8:27b      # 18 GB, 256K context, tools
+  elif [ "$gib" -ge 15 ]; then echo gpt-oss:20b    # 14 GB, 128K context, tools
+  elif [ "$gib" -ge 10 ]; then echo mimo-v2.6:9b   # 6.6 GB, code and agents, tools
+  else echo qwen3.5:4b                             # 3.3 GB, tools
+  fi
 }
 
 # Writes .env once; an existing .env (and so every secret) is never regenerated.
@@ -312,6 +335,12 @@ EOF
     univer)
       replace_file "$dir/.env" </dev/null
       ;;
+    ollama)
+      echo "OLLAMA_MODEL=$(local_model)" | replace_file "$dir/.env"
+      ;;
+    searxng)
+      echo "SEARXNG_SECRET=$(rand_hex 32)" | replace_file "$dir/.env"
+      ;;
   esac
   chmod 600 "$dir/.env"
   sync "$dir/.env"
@@ -374,7 +403,7 @@ case $cmd in
       IFS='|' read -r port desc <<<"$(describe "$a")"
       state=$(systemctl is-active "openclaw-app@$a.service" 2>/dev/null || true)
       access=no
-      if [ -f "$ACCESS/$a.json" ]; then access=api; elif [ "$a" = univer ]; then access=-; fi
+      if [ -f "$ACCESS/$a.json" ]; then access=api; elif [ "$a" = univer ] || [ "$a" = ollama ]; then access=-; fi
       printf '%-13s %-6s %-9s %-8s %s\n' "$a" "$port" "${state:-inactive}" "$access" "$desc"
     done
     ;;
@@ -394,6 +423,18 @@ case $cmd in
     echo "descargando y arrancando $app (la primera vez puede tardar varios minutos)..."
     # restart, not start: an app that is already running picks up the refreshed files and .env.
     systemctl restart "openclaw-app@$app.service"
+    if local_only "$app"; then
+      if [ -e "$(revoked_marker "$app")" ]; then
+        revoke "$app"
+        echo "OpenClaw no recibe acceso a $app: un administrador lo revocó (sudo openclaw-apps grant $app lo devuelve)"
+      else
+        (grant "$app") || echo "aviso: OpenClaw no recibió acceso a $app; reintenta: sudo openclaw-apps grant $app" >&2
+      fi
+      IFS='|' read -r _ desc <<<"$(describe "$app")"
+      echo "$desc activo (solo en este equipo)"
+      [ "$app" != ollama ] || echo "modelo $(env_get ollama OLLAMA_MODEL): se descarga en segundo plano (sudo openclaw-apps logs ollama)"
+      exit 0
+    fi
     if [ "$app" = engram ]; then
       # A fresh Engram makes its first registered account the administrator: claim it on loopback
       # before the network can reach it. Without the claim the TLS front stays closed.
@@ -446,6 +487,7 @@ case $cmd in
       invoiceninja) grep -E '^(IN_USER_EMAIL|IN_PASSWORD)=' "$STATE/$app/.env" ;;
       supabase) grep -E '^(DASHBOARD_USERNAME|DASHBOARD_PASSWORD|POSTGRES_PASSWORD|ANON_KEY|SERVICE_ROLE_KEY)=' "$STATE/$app/.env" ;;
       univer) echo "Sin cuentas: los documentos se guardan en el navegador." ;;
+      ollama|searxng) echo "Sin cuentas: solo escucha en 127.0.0.1 de este equipo." ;;
     esac
     ;;
   purge)

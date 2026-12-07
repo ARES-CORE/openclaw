@@ -23,7 +23,14 @@ use crate::message::ToolSpec;
 pub const DEFAULT_ACCESS_DIR: &str = "/var/lib/openclaw-access";
 pub const DEFAULT_BROKER_SOCKET: &str = "/run/openclaw-apps.sock";
 
-const APPS: [&str; 4] = ["engram", "invoiceninja", "supabase", "univer"];
+pub const APPS: [&str; 6] = [
+    "engram",
+    "invoiceninja",
+    "ollama",
+    "searxng",
+    "supabase",
+    "univer",
+];
 const MAX_OUTPUT: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// `enable` pulls images (and builds Engram) on first use.
@@ -131,7 +138,8 @@ pub fn specs(ctx: &AppsContext) -> Vec<ToolSpec> {
     if ctx.broker_socket.exists() {
         specs.push(ToolSpec {
             name: "apps",
-            description: "Manage the optional system apps: engram (memory), invoiceninja (invoicing), supabase \
+            description: "Manage the optional system apps: engram (memory), invoiceninja (invoicing), ollama \
+                (local model: your offline fallback), searxng (web search: gives you `web_search`), supabase \
                 (database), univer (office: sheets and documents in the browser). `list` shows each app and its \
                 state; `status` details one; `enable` installs and starts it (first time: several minutes) and \
                 gives this agent its own tool for it; `disable` stops it and keeps its data.",

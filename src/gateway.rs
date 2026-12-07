@@ -7,9 +7,9 @@ use crate::agent::{Agent, AgentEvent};
 use crate::approval::{ApprovalRequest, Approver};
 use crate::config::{AuthMode, Config};
 use anyhow::{Context, Result, bail};
-use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
@@ -52,6 +52,9 @@ const METHODS: &[&str] = &[
     "chat.history",
     "chat.send",
     "approval.resolve",
+    "kiosk.list",
+    "kiosk.set",
+    "kiosk.publish",
 ];
 const EVENTS: &[&str] = &[
     "connect.challenge",
@@ -121,6 +124,9 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/app.js", get(ui_js))
         .route("/app.css", get(ui_css))
         .route("/health", get(health))
+        .route("/apps/{id}", get(user_app_redirect))
+        .route("/apps/{id}/", get(user_app_index))
+        .route("/apps/{id}/{*path}", get(user_app_file))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .with_state(state)
@@ -274,6 +280,60 @@ async fn ui_js() -> Response {
 
 async fn ui_css() -> Response {
     ui_asset(UI_CSS, "text/css; charset=utf-8")
+}
+
+// ---------- User apps (see crate::kiosk) ----------
+
+async fn user_app_redirect(Path(id): Path<String>) -> Response {
+    if !crate::kiosk::valid_name(&id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    axum::response::Redirect::permanent(&format!("/apps/{id}/")).into_response()
+}
+
+async fn user_app_index(
+    State(state): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+) -> Response {
+    serve_user_app(&state, &id, "").await
+}
+
+async fn user_app_file(
+    State(state): State<Arc<GatewayState>>,
+    Path((id, path)): Path<(String, String)>,
+) -> Response {
+    serve_user_app(&state, &id, &path).await
+}
+
+/// A published user app's file, as a sandboxed document with an opaque origin.
+async fn serve_user_app(state: &GatewayState, id: &str, path: &str) -> Response {
+    let workspace = state.agent.tool_context().workspace.clone();
+    let Some(file) = crate::kiosk::published_file(&workspace, id, path) else {
+        return (StatusCode::NOT_FOUND, "not found\n").into_response();
+    };
+    let Ok(body) = tokio::fs::read(&file).await else {
+        return (StatusCode::NOT_FOUND, "not found\n").into_response();
+    };
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(crate::kiosk::content_type(&file)),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(crate::kiosk::USER_APP_CSP),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
 }
 
 async fn health() -> Json<Value> {
@@ -565,7 +625,11 @@ async fn dispatch(
         }
         "models.list" => {
             require_scope(scopes, "operator.read")?;
-            Ok(json!({ "models": [{ "id": state.agent.model_ref(), "default": true }] }))
+            Ok(
+                json!({ "models": state.agent.model_refs().iter().enumerate()
+                .map(|(i, id)| json!({ "id": id, "default": i == 0, "fallback": i > 0 }))
+                .collect::<Vec<_>>() }),
+            )
         }
         "sessions.list" => {
             require_scope(scopes, "operator.read")?;
@@ -607,6 +671,45 @@ async fn dispatch(
             let run_id = idempotency;
             spawn_chat_run(state.clone(), out.clone(), run_id.clone(), key, text);
             Ok(json!({ "runId": run_id, "status": "started" }))
+        }
+        "kiosk.list" => {
+            require_scope(scopes, "operator.read")?;
+            let tools = state.agent.tool_context();
+            let (system, system_error) = match crate::kiosk::system_apps(&tools.apps).await {
+                Ok(list) => (list.map(Value::from).unwrap_or(Value::Null), Value::Null),
+                Err(error) => (Value::Null, Value::from(client_error(&error))),
+            };
+            Ok(json!({
+                "system": system,
+                "systemError": system_error,
+                "mine": crate::kiosk::user_apps(&tools.workspace),
+            }))
+        }
+        "kiosk.set" => {
+            require_scope(scopes, "operator.write")?;
+            let app = param_str(params, "app")?;
+            let enabled = params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| error_body("INVALID_REQUEST", "params.enabled must be a boolean"))?;
+            let output =
+                crate::kiosk::set_system_app(&state.agent.tool_context().apps, app, enabled)
+                    .await
+                    .map_err(internal)?;
+            Ok(json!({ "ok": true, "output": output }))
+        }
+        "kiosk.publish" => {
+            require_scope(scopes, "operator.write")?;
+            let app = param_str(params, "app")?;
+            let published = params
+                .get("published")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    error_body("INVALID_REQUEST", "params.published must be a boolean")
+                })?;
+            crate::kiosk::set_published(&state.agent.tool_context().workspace, app, published)
+                .map_err(|e| error_body("INVALID_REQUEST", client_error(&e)))?;
+            Ok(json!({ "ok": true, "published": published }))
         }
         "approval.resolve" => {
             require_scope(scopes, "operator.write")?;
