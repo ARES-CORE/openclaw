@@ -2,6 +2,8 @@
 # Build the OpenClaw live/installer ISO (BIOS + UEFI hybrid, ISO9660 + Rock Ridge + Joliet).
 #
 #   sudo OPENCLAW_BIN=target/x86_64-unknown-linux-musl/release/openclaw iso/build.sh
+#   sudo PROFILE=studio ... iso/build.sh   studio profile: the server plus a light desktop (Xfce),
+#                                         low-latency audio (PipeWire) and the REAPER setup assistant
 #
 # Layout of the result:
 #   /boot/grub/grub.cfg            GRUB menu (BIOS El Torito + EFI image from grub-mkrescue)
@@ -22,10 +24,14 @@ MIRROR=${MIRROR:-http://archive.ubuntu.com/ubuntu}
 SECURITY_MIRROR=${SECURITY_MIRROR:-http://security.ubuntu.com/ubuntu}
 ARCH=amd64
 WITH_FIRMWARE=${WITH_FIRMWARE:-0}
+PROFILE=${PROFILE:-server}
+case "$PROFILE" in server|studio) ;; *) echo "PROFILE must be server or studio" >&2; exit 1 ;; esac
 WORK=${WORK:-$repo_root/build/iso}
 OPENCLAW_BIN=${OPENCLAW_BIN:-$repo_root/target/x86_64-unknown-linux-musl/release/openclaw}
 VERSION=$("$OPENCLAW_BIN" --version | awk '{print $2}')
-OUT=${OUT:-$repo_root/build/openclaw-$VERSION-$ARCH.iso}
+suffix=""
+[ "$PROFILE" = studio ] && suffix=-studio
+OUT=${OUT:-$repo_root/build/openclaw-$VERSION$suffix-$ARCH.iso}
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$repo_root" log -1 --format=%ct 2>/dev/null || date +%s)}
 
 log() { printf '\n==> %s\n' "$*"; }
@@ -119,11 +125,25 @@ packages=(
   iwd wireless-regdb
 )
 [ "$WITH_FIRMWARE" = 1 ] && packages+=(linux-firmware)
+if [ "$PROFILE" = studio ]; then
+  packages+=(
+    # Light desktop with autologin; REAPER is an X11/GTK3 program.
+    xserver-xorg-core xserver-xorg-input-libinput lightdm lightdm-gtk-greeter
+    xfce4-session xfwm4 xfce4-panel xfdesktop4 xfce4-settings xfce4-terminal thunar xfconf
+    dbus-user-session at-spi2-core adwaita-icon-theme librsvg2-common xdg-utils libgtk-3-0t64
+    # Low-latency audio: PipeWire for ALSA, PulseAudio and JACK clients, realtime scheduling.
+    pipewire pipewire-pulse pipewire-alsa pipewire-jack wireplumber rtkit pavucontrol alsa-utils
+    # The REAPER assistant and the reaper-daemon MCP server (pure Python standard library).
+    python3 xz-utils
+  )
+fi
 in_root apt-get install -y -q --no-install-recommends "${packages[@]}"
 
 log "install OpenClaw"
 install -m 0755 "$OPENCLAW_BIN" "$rootfs/usr/local/bin/openclaw"
 cp -a "$here/rootfs/." "$rootfs/"
+[ "$PROFILE" = studio ] && cp -a "$here/profiles/studio/rootfs/." "$rootfs/"
+echo "$PROFILE" > "$rootfs/etc/openclaw/profile"
 # Optional apps: compose templates, started on demand with openclaw-apps.
 rm -rf "$here/apps/univer/web/dist"
 "$here/apps/stage.sh" "$rootfs/usr/share/openclaw/apps"
@@ -133,8 +153,24 @@ install -m 0644 "$repo_root/MANUAL.md" "$repo_root/LICENSE" "$rootfs/usr/share/d
 in_root useradd --system --home-dir /var/lib/openclaw --no-create-home --shell /usr/sbin/nologin openclaw
 in_root systemctl enable openclaw-gateway.service openclaw-telegram.service systemd-networkd.service systemd-resolved.service \
   openclaw-tls.service nginx.service openclaw-apps-broker.socket openclaw-firewall.service \
-  openclaw-selftest.service systemd-oomd.service systemd-timesyncd.service fstrim.timer \
+  openclaw-selftest.service systemd-oomd.service systemd-timesyncd.service fstrim.timer openclaw-apps-backup.timer \
   unattended-upgrades.service iwd.service
+if [ "$PROFILE" = studio ]; then
+  # Desktop user without sudo; it shares /var/lib/openclaw-studio with the agent (group, setgid, umask 007).
+  in_root groupadd --system openclaw-studio
+  in_root useradd --create-home --shell /bin/bash --comment "OpenClaw estudio" \
+    --groups audio,video,render,openclaw-studio estudio
+  in_root usermod --append --groups openclaw-studio openclaw
+  chmod 0755 "$rootfs/usr/local/bin/openclaw-studio-setup"
+  in_root systemd-tmpfiles --create /etc/tmpfiles.d/openclaw-studio.conf
+  in_root systemctl enable lightdm.service
+  in_root systemctl set-default graphical.target
+  in_root systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service
+  # JACK programs (REAPER's JACK backend included) get PipeWire's libjack.
+  [ -e "$rootfs/usr/lib/x86_64-linux-gnu/pipewire-0.3/jack/libjack.so.0" ] || die "pipewire-jack's libjack not found"
+  echo /usr/lib/x86_64-linux-gnu/pipewire-0.3/jack > "$rootfs/etc/ld.so.conf.d/pipewire-jack-x86_64-linux-gnu.conf"
+  in_root ldconfig
+fi
 in_root nft -c -f /etc/openclaw/firewall.nft || die "firewall rules do not parse"
 # nginx serves only the TLS fronts (Gateway always, each optional app once enabled);
 # the distribution's default site (port 80) is dropped.
@@ -229,6 +265,9 @@ mksquashfs "$rootfs" "$media/casper/filesystem.squashfs" -noappend -comp zstd -X
 
 log "boot files"
 install -m 0644 "$here/boot/grub.cfg" "$media/boot/grub/grub.cfg"
+# Studio: full preemption and threaded interrupts on every live entry (the installed system gets the
+# same from /etc/default/grub.d/zz-openclaw-studio.cfg).
+[ "$PROFILE" = studio ] && sed -i 's/boot=casper /boot=casper preempt=full threadirqs /' "$media/boot/grub/grub.cfg"
 echo "OpenClaw $VERSION $ARCH ($SUITE) $(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d)" > "$media/.disk/info"
 (cd "$media" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$WORK/sha256sums.txt")
 # casper-md5check verifies the medium at boot against md5sum.txt (Ubuntu's format); without it the

@@ -1,0 +1,33 @@
+// OpenClaw appliance config, studio profile. API keys go in /var/lib/openclaw/.env (mode 600), never here.
+{
+  // The cloud model answers first; when it cannot (no internet, no key, rate limit, outage) the agent
+  // goes on with the local model of the ollama app (sudo openclaw-apps enable ollama), named `openclaw`.
+  agent: {
+    model: "anthropic/claude-sonnet-5-5",
+    fallbacks: ["ollama/openclaw"],
+    workspace: "/var/lib/openclaw/workspace",
+  },
+  // Loopback only: the LAN reaches it through nginx on :18789 with TLS (wss://), so the
+  // bearer token never crosses the network in clear text. Token auth stays mandatory.
+  gateway: { bind: "127.0.0.1", port: 18790, auth: { mode: "token" }, http: { chatCompletions: false } },
+  tools: { confineToWorkspace: true, execTimeoutSecs: 120 },
+  // REAPER through reaper-daemon. openclaw-studio-setup (run by the desktop user) installs REAPER and
+  // clones the bridge here; until then the server does not start and its tools are simply absent.
+  // It runs confined like exec: it writes only the bridge folder (inbox/outbox) and its own home.
+  mcp: {
+    servers: {
+      reaper: {
+        command: "/usr/bin/python3",
+        args: ["-s", "-E", "/var/lib/openclaw-studio/reaper-daemon/reaper_mcp.py"],
+        env: { REAPER_DAEMON_ROOT: "/var/lib/openclaw-studio/reaper-daemon" },
+        cwd: "/var/lib/openclaw-studio/agent",
+        writePaths: ["/var/lib/openclaw-studio/reaper-daemon"],
+        timeoutSecs: 120,
+        // Files it creates stay read/write for the openclaw-studio group (REAPER's side).
+        umask: "007",
+        // Read-only status: no question each time. Everything else asks first, like exec.
+        trustedTools: ["get_status", "get_context"],
+      },
+    },
+  },
+}

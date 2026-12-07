@@ -7,4 +7,9 @@ services:
       - "127.0.0.1:18090:80"
     volumes:
       - ./web:/usr/share/nginx/html:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
     restart: unless-stopped

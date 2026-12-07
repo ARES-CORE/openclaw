@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Instalar REAPER para OpenClaw
+Comment=Instala REAPER (tras aceptar su licencia) y conecta el agente con reaper-daemon
+Exec=xfce4-terminal --title "OpenClaw estudio" --hold -x /usr/local/bin/openclaw-studio-setup
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;Settings;

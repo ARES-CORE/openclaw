@@ -118,4 +118,61 @@ else
   fail mcp-sandbox "$(echo "$mcp_out" | xargs)"
 fi
 
+# Studio profile: desktop session, low-latency audio, the folder shared with REAPER, the assistant.
+if [ "$(cat /etc/openclaw/profile 2>/dev/null)" = studio ]; then
+  session=""
+  for _ in $(seq 1 60); do
+    if pgrep -u estudio -x xfce4-session >/dev/null && pgrep -u estudio -x pipewire >/dev/null \
+       && pgrep -u estudio -x wireplumber >/dev/null; then
+      session=yes
+      break
+    fi
+    sleep 2
+  done
+  if [ -n "$session" ]; then
+    pass studio-session "escritorio Xfce de estudio con PipeWire y WirePlumber"
+  else
+    fail studio-session "lightdm=$(systemctl is-active lightdm) procesos: $(pgrep -u estudio -l | awk '{print $2}' | xargs)"
+  fi
+  rt=$(runuser -u estudio -- sh -c 'ulimit -r; ulimit -l' | xargs)
+  if [ "$rt" = "95 unlimited" ]; then pass studio-rtlimits "rtprio 95, memlock ilimitado"; else fail studio-rtlimits "$rt"; fi
+  preempt=$(journalctl -k -b --no-pager -o cat 2>/dev/null | grep -m1 -o 'Dynamic Preempt: [a-z]*')
+  if grep -qw threadirqs /proc/cmdline; then
+    if [ "$preempt" = "Dynamic Preempt: full" ] && pgrep -x 'irq/[0-9]*-.*' >/dev/null; then
+      pass studio-kernel "$preempt, interrupciones en hilos"
+    else
+      fail studio-kernel "preempt: ${preempt:-?}; hilos irq: $(pgrep -c 'irq/' || true)"
+    fi
+  else
+    pass studio-kernel "arranque sin threadirqs (prueba); el instalado lo añade: $(grep -c threadirqs /etc/default/grub.d/zz-openclaw-studio.cfg) regla"
+  fi
+  # What the agent writes, REAPER's user can change, and the reverse: group + setgid, and both sides
+  # create with umask 007 (the reaper MCP server's "umask", the REAPER launcher).
+  shared=/var/lib/openclaw-studio
+  a=$shared/selftest-agent.$$ b=$shared/selftest-desk.$$
+  if runuser -u openclaw -- sh -c "umask 007; echo a > '$a'" && runuser -u estudio -- sh -c "umask 007; echo b > '$b'" \
+     && runuser -u estudio -- sh -c "echo x >> '$a'" && runuser -u openclaw -- sh -c "echo y >> '$b'" \
+     && [ "$(stat -c %G "$a" "$b" | sort -u)" = openclaw-studio ]; then
+    pass studio-share "carpeta compartida: el agente y el escritorio se leen y escriben (grupo openclaw-studio)"
+  else
+    fail studio-share "$(stat -c '%A %U:%G %n' "$shared" "$a" "$b" 2>&1 | xargs)"
+  fi
+  rm -f "$a" "$b"
+  umask_cfg=$(grep -c 'umask: "007"' /etc/openclaw/openclaw.json)
+  [ "$umask_cfg" = 1 ] || fail studio-umask "el servidor reaper no fija umask 007"
+  gw=$(systemctl show -p SupplementaryGroups -p ReadWritePaths openclaw-gateway.service | xargs)
+  if [[ $gw == *openclaw-studio* ]] && [[ $gw == *"/var/lib/openclaw-studio"* ]]; then
+    pass studio-gateway "$gw"
+  else
+    fail studio-gateway "$gw"
+  fi
+  servers=$(as_openclaw /usr/local/bin/openclaw tools list 2>&1 | grep -c '^mcp__reaper__' || true)
+  setup=$(runuser -u estudio -- /usr/local/bin/openclaw-studio-setup --check 2>&1)
+  if [[ $setup == listo:* ]]; then
+    pass studio-setup "$setup (herramientas reaper visibles ahora: $servers, aparecen tras instalar)"
+  else
+    fail studio-setup "$setup"
+  fi
+fi
+
 if [ "$failed" -eq 0 ]; then echo "OPENCLAW-SELFTEST: PASS"; else echo "OPENCLAW-SELFTEST: FAIL ($failed)"; fi

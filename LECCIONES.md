@@ -222,3 +222,46 @@
 - **Regla:** al subir de versión, comprobar cada paquete contra el índice de la versión destino antes de
   construir, y resolver por existencia (`apt-cache show`) los nombres que cambian; usar el guion `gutsy` de
   debootstrap cuando falte el de la versión.
+
+## 34. Interpretar "quita las dependencias" sin confirmar qué se quita
+- **Error:** se planeó retirar las apps y la ventana de chat al leer "que salga por Telegram, quita las otras
+  dependencias"; el dueño quería conservarlas y reforzarlas.
+- **Causa raíz:** una orden ambigua de borrado se trató como clara.
+- **Regla:** quitar funciones existentes solo con orden explícita sobre cada una; ante la duda, añadir (Telegram
+  como canal más) y conservar. Pedir funcionalidad no autoriza retirar lo que ya funciona.
+
+## 35. Macros de registro que chocan con métodos del mismo nombre
+- **Error:** `tracing::info!(x = value.as_str())` no compilaba: dentro de la macro `as_str` se resolvía contra el
+  trait `Value` de `tracing`.
+- **Causa raíz:** la macro importa sus traits en el ámbito de los argumentos.
+- **Regla:** calcular los valores fuera de la macro y pasar variables simples.
+
+## 36. Healthcheck que sigue redirecciones
+- **Error:** el healthcheck de nginx de Invoice Ninja (`wget -O /dev/null /`) marcaba el contenedor `unhealthy`:
+  la app responde 302 hacia su URL pública (TLS en el host), que desde dentro no existe.
+- **Causa raíz:** se comprobó la página final en vez de la respuesta del propio servicio.
+- **Regla:** un healthcheck juzga solo el servicio que vigila (`wget -S --spider` y aceptar 2xx/3xx; un 502 del
+  backend sigue siendo fallo) y se prueba en vivo, no solo con `compose config`.
+
+## 37. Ajustes de prueba que el producto no ve
+- **Error:** tras un respaldo, `openclaw-apps` rearrancó Supabase sin el override del entorno de prueba (CA del
+  proxy, límite de archivos) y el pooler quedó `unhealthy`.
+- **Causa raíz:** el override se añadía solo en las llamadas del script de prueba, no en la configuración de la app.
+- **Regla:** lo que la prueba necesita se escribe donde el producto lo lee (`COMPOSE_FILE` del `.env` de la app),
+  para que cualquier camino (respaldo, restauración, reinicio) use lo mismo.
+
+## 38. Software comercial dentro de un ISO
+- **Error potencial:** meter REAPER en el ISO o instalarlo sin aceptar su licencia.
+- **Causa raíz:** REAPER es comercial (evaluación de 60 días); su distribución y uso dependen de esa licencia.
+- **Regla:** el ISO no lo trae; un asistente lo descarga del sitio oficial solo tras escribir `ACEPTO`, lo instala
+  por usuario, guarda la suma SHA-256 y permite exigir una (`REAPER_SHA256`). Si el host de descarga no es
+  alcanzable desde el entorno de construcción, se dice y no se inventa la suma.
+
+## 39. ACL que desaparecen en el live
+- **Error:** la autoprueba del ISO estudio falló en `studio-share`: los archivos del agente no eran escribibles por
+  el escritorio. La carpeta tenía ACL por defecto en el árbol de construcción, pero no en el sistema arrancado.
+- **Causa raíz:** `mksquashfs` no guarda los ACL (`system.posix_acl_*`) y el overlay del live los rechaza
+  (`setfacl: Operation not supported`), así que ni el archivo ni `tmpfiles` al arrancar podían ponerlos.
+- **Regla:** compartir entre usuarios con grupo + setgid + `umask 007` en cada proceso que escribe (opción `umask`
+  del servidor MCP, lanzador de REAPER), no con ACL; reproducir el montaje del live (squashfs + overlay sobre
+  tmpfs) antes de dar por buena una suposición sobre el sistema de archivos.

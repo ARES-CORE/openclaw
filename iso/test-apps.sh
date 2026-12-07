@@ -21,7 +21,7 @@ apps=("$@")
 
 work=$(mktemp -d)
 export OPENCLAW_APPS_TEMPLATES=$work/templates OPENCLAW_APPS_STATE=$work/state OPENCLAW_TLS_DIR=$work/tls
-export OPENCLAW_ACCESS_DIR=$work/access OPENCLAW_ACCESS_GROUP=root
+export OPENCLAW_ACCESS_DIR=$work/access OPENCLAW_ACCESS_GROUP=root OPENCLAW_APPS_BACKUPS=$work/backups
 # Default: the most recently built of target/release and target/debug.
 openclaw_bin=${OPENCLAW_BIN:-}
 if [ -z "$openclaw_bin" ]; then
@@ -44,7 +44,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# docker compose with the app's own file list (COMPOSE_FILE in .env, else the default file) plus EXTRA_COMPOSE.
+# docker compose with the app's own file list (COMPOSE_FILE in .env, else the default file).
 compose() {
   local files
   files=$(sed -n 's/^COMPOSE_FILE=//p' .env)
@@ -52,8 +52,14 @@ compose() {
     files=compose.yml
     [ -f docker-compose.yml ] && files=docker-compose.yml
   fi
-  [ -z "${EXTRA_COMPOSE:-}" ] || files=$files:$EXTRA_COMPOSE
   COMPOSE_FILE=$files docker compose --env-file .env "$@"
+}
+# EXTRA_COMPOSE goes into the app's own COMPOSE_FILE, so openclaw-apps (backup, restore) uses it too.
+add_extra_compose() {
+  [ -n "${EXTRA_COMPOSE:-}" ] || return 0
+  local env=$1/.env
+  grep -q '^COMPOSE_FILE=' "$env" || echo "COMPOSE_FILE=$(cd "$1" && ls docker-compose.yml 2>/dev/null || echo compose.yml)" >> "$env"
+  sed -i "s#^COMPOSE_FILE=.*#&:$EXTRA_COMPOSE#" "$env"
 }
 env_get() { sed -n "s/^$2=//p" "$OPENCLAW_APPS_STATE/$1/.env"; }
 
@@ -209,6 +215,48 @@ check_access() {
   echo "  revoke persistente; grant lo devuelve"
 }
 
+# Every container of the app runs with no-new-privileges and a process limit (openclaw-hardening.yml).
+check_hardening() {
+  local app=$1 id bad=0 count=0 opts
+  for id in $(docker ps -q --filter "label=com.docker.compose.project=$app"); do
+    count=$((count + 1))
+    opts=$(docker inspect -f '{{.Name}} {{json .HostConfig.SecurityOpt}} {{.HostConfig.PidsLimit}}' "$id")
+    if [[ $opts != *no-new-privileges:true* ]] || [[ $opts != *" 4096" ]]; then echo "  sin límites: $opts"; bad=1; fi
+  done
+  [ "$bad" = 0 ] && [ "$count" -gt 0 ] && echo "  $count contenedores con no-new-privileges y pids_limit 4096"
+}
+
+# A backup taken now, a change made after it, then a restore: the change is gone, the data before it is back,
+# and the app (and OpenClaw's access to it) works again.
+check_backup_restore() {
+  local app=$1 file before after
+  case $app in
+    supabase) before=$(tool supabase '{"method":"GET","path":"/rest/v1/openclaw_check","query":{"select":"name"}}') ;;
+    invoiceninja) before=$(tool invoiceninja '{"method":"GET","path":"/api/v1/invoices"}' | sed 1d | jq '.data | length') ;;
+    *) before='' ;;
+  esac
+  file=$("$openclaw_apps" backup "$app" | tail -n 1) || { echo "  respaldo: falló"; return 1; }
+  [ "$(stat -c '%a %U' "$file")" = "600 root" ] || { echo "  respaldo: permisos $(stat -c '%a %U' "$file")"; return 1; }
+  echo "  respaldo: $(basename "$file") ($(du -h "$file" | cut -f1), 600 root)"
+  case $app in
+    supabase) tool supabase '{"method":"POST","path":"/rest/v1/openclaw_check","body":{"name":"despues del respaldo"}}' >/dev/null ;;
+    invoiceninja)
+      local id
+      id=$(tool invoiceninja '{"method":"GET","path":"/api/v1/clients"}' | sed 1d | jq -r '.data[0].id')
+      tool invoiceninja "{\"method\":\"POST\",\"path\":\"/api/v1/invoices\",\"body\":{\"client_id\":\"$id\",\"line_items\":[{\"product_key\":\"Extra\",\"quantity\":1,\"cost\":5}]}}" >/dev/null
+      ;;
+  esac
+  "$openclaw_apps" restore "$app" "$file" --yes >/dev/null || { echo "  restaurar: falló"; return 1; }
+  check "$app" >/dev/null || { echo "  tras restaurar: la app no responde"; return 1; }
+  case $app in
+    supabase) after=$(tool supabase '{"method":"GET","path":"/rest/v1/openclaw_check","query":{"select":"name"}}') ;;
+    invoiceninja) after=$(tool invoiceninja '{"method":"GET","path":"/api/v1/invoices"}' | sed 1d | jq '.data | length') ;;
+    *) after='' ;;
+  esac
+  if [ "$before" != "$after" ]; then echo "  restaurar: antes=$before después=$after"; return 1; fi
+  echo "  restaurado: los datos volvieron al momento del respaldo${before:+ ($(tr '\n' ' ' <<<"$before" | cut -c1-80))}"
+}
+
 # ports <app>: public TLS port and the loopback port its containers publish.
 ports() {
   case $1 in
@@ -261,8 +309,9 @@ failed=()
 for app in "${apps[@]}"; do
   echo "== $app"
   dir=$("$openclaw_apps" init "$app")
+  add_extra_compose "$dir"
   if (cd "$dir" && compose up --detach --wait --wait-timeout 1800 --remove-orphans) && check "$app" \
-     && check_exposure "$app" && check_access "$app"; then
+     && check_exposure "$app" && check_hardening "$app" && check_access "$app" && check_backup_restore "$app"; then
     echo "  OK"
   else
     echo "  FALLO"

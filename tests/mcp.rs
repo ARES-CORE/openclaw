@@ -45,6 +45,7 @@ async fn lists_calls_and_recovers() {
         &server(|s| {
             s.env.insert("PLAIN".into(), "plain-value".into());
             s.env_from = vec!["OPENCLAW_TEST_MCP_PASSED".into()];
+            s.umask = Some("027".into());
         }),
         dir.path().to_path_buf(),
         None,
@@ -64,7 +65,8 @@ async fn lists_calls_and_recovers() {
             "mcp__test__crash",
             "mcp__test__read_file",
             "mcp__test__write_file",
-            "mcp__test__env"
+            "mcp__test__env",
+            "mcp__test__umask"
         ]
     );
 
@@ -89,6 +91,12 @@ async fn lists_calls_and_recovers() {
             .unwrap();
         assert_eq!(out, value, "{name}");
     }
+
+    // The configured file creation mask reaches the server.
+    assert_eq!(
+        mcp.call("mcp__test__umask", &json!({})).await.unwrap(),
+        "027"
+    );
 
     // A server that stops answering is killed; the next call starts a fresh one.
     let error = mcp.call("mcp__test__slow", &json!({})).await.unwrap_err();
@@ -132,6 +140,31 @@ async fn a_server_that_cannot_start_is_skipped() {
         },
     );
     assert!(Mcp::new(&config, dir.path().to_path_buf(), None).is_empty());
+    // A mask that leaves files writable by others is refused.
+    assert!(
+        !Mcp::new(
+            &server(|s| s.umask = Some("002".into())),
+            dir.path().to_path_buf(),
+            None
+        )
+        .is_empty()
+    );
+    assert!(
+        Mcp::new(
+            &server(|s| s.umask = Some("000".into())),
+            dir.path().to_path_buf(),
+            None
+        )
+        .is_empty()
+    );
+    assert!(
+        Mcp::new(
+            &server(|s| s.umask = Some("9".into())),
+            dir.path().to_path_buf(),
+            None
+        )
+        .is_empty()
+    );
 }
 
 /// Whether `openclaw __sandbox-run` can enforce Landlock on this kernel.

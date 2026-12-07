@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=OpenClaw estudio: primer arranque
+Exec=/usr/local/bin/openclaw-studio-setup --first-login
+Terminal=false
+OnlyShowIn=XFCE;
+X-XFCE-Autostart-Override=true
