@@ -679,7 +679,8 @@ más:
   El control real de REAPER solo se puede comprobar en un equipo con REAPER.
 - Autoprueba en QEMU: `SELFTEST=1 KERNEL_ARGS="preempt=full threadirqs" iso/test-boot.sh
   build/openclaw-<versión>-studio-amd64.iso bios` añade las comprobaciones `studio-*` (sesión con PipeWire,
-  límites, núcleo, carpeta compartida, unidades, asistente `--check`).
+  límites, núcleo, carpeta compartida, unidades, asistente `--check`). Resultado (2026-12-07, QEMU TCG, BIOS):
+  `OPENCLAW-SELFTEST: PASS` en 145 s, con `Dynamic Preempt: full` e interrupciones en hilos.
 
 ### Reversa
 - MCP: quitar `mcp.servers` de la configuración (o `enabled: false` por servidor).
