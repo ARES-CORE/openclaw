@@ -130,3 +130,18 @@
 - **Regla:** todo secreto se escribe en temporal, `fsync`, se renombra y se sincroniza el directorio; al
   arrancar se valida el contenido (el certificado corresponde a la clave), no la existencia. El token del
   Gateway hace `sync_all` antes de publicarse. La prueba arranca el disco dos veces.
+
+## 23. Apps en HTTP plano y un origen sin puerto
+- **Error:** las apps opcionales publicaban HTTP plano en todas las interfaces: contraseñas, claves de API y
+  datos viajaban sin cifrar por la red, y Postgres de Supabase también. Invoice Ninja confiaba en cualquier
+  `X-Forwarded-*` (`TRUSTED_PROXIES=*`) con el puerto expuesto, así que cualquiera en la red podía falsearlas.
+  Engram armaba sus orígenes permitidos (CORS y WebSocket) con `PHX_HOST` sin puerto, y el navegador envía
+  `https://IP:4000`: el origen nunca coincidía.
+- **Causa raíz:** cada app se publicó como venía en su compose, sin un frente común. "Funciona en la LAN" se tomó
+  como suficiente, y el formato de `PHX_HOST` no se comprobó leyendo el código del fork.
+- **Regla:** todo servicio del sistema publica solo en 127.0.0.1 y sale a la red por nginx con TLS (mismos
+  snippets que el Gateway). Las cabeceras de proxy las fija nginx. Los protocolos que no son HTTP llevan TLS
+  propio y obligatorio (Supavisor `enforce_ssl`). La prueba verifica el certificado, la publicación solo en
+  loopback, la redirección de `http://` y el rechazo sin TLS. Si una app lee una variable de entorno, se mira en
+  su código cómo la usa.
+

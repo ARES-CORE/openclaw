@@ -1,4 +1,4 @@
-# Invoice Ninja (invoicing) — official image, MySQL and Redis on a private network, nginx on port 8080.
+# Invoice Ninja (invoicing) — official image, MySQL and Redis on a private network, nginx on 127.0.0.1:18080 (TLS on :8080 via the host nginx).
 name: invoiceninja
 services:
   app:
@@ -15,7 +15,7 @@ services:
   nginx:
     image: nginx:1.30.8-alpine
     ports:
-      - "8080:80"
+      - "127.0.0.1:18080:80"
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - app_public:/var/www/html/public:ro

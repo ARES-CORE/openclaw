@@ -254,12 +254,32 @@ disco con otro sistema. Para descartar la rama: `git branch -D ares/openclaw-iso
 Cada app es un proyecto Docker Compose con versiones fijadas. El ISO trae las plantillas en
 `/usr/share/openclaw/apps`; no arranca ninguna hasta que se activa. Docker también queda apagado hasta entonces.
 
-| App | Qué es | Puerto | Origen |
-|---|---|---|---|
-| `engram` | Memoria (notas markdown con búsqueda semántica, MCP) | 4000 | Fork `sapplopez57-eng/engram` en el commit `fef5dc2b7ff8`, compilado en el equipo |
-| `invoiceninja` | Facturación | 8080 | Imagen `invoiceninja/invoiceninja-debian:5.14.1`, MySQL 8.4.13, Redis 8.6.9 |
-| `supabase` | Base de datos (Postgres 17, API REST, auth, storage, Studio) | 8000; Postgres 5432/6543 | Despliegue oficial de `supabase/supabase` copiado en `iso/apps/supabase` (ver `UPSTREAM.txt`) |
-| `univer` | Oficina: hoja de cálculo y documento en el navegador | 8090 | `@univerjs/presets` 1.6.2 compilado con Vite 8.4.1 en `iso/apps/univer/web` |
+| App | Qué es | HTTPS en la red | Solo local (contenedores) | Origen |
+|---|---|---|---|---|
+| `engram` | Memoria (notas markdown con búsqueda semántica, MCP) | 4000 | 127.0.0.1:14000 | Fork `sapplopez57-eng/engram` en el commit `fef5dc2b7ff8`, compilado en el equipo |
+| `invoiceninja` | Facturación | 8080 | 127.0.0.1:18080 | Imagen `invoiceninja/invoiceninja-debian:5.14.1`, MySQL 8.4.13, Redis 8.6.9 |
+| `supabase` | Base de datos (Postgres 17, API REST, auth, storage, Studio) | 8000; Postgres con TLS obligatorio en 5432/6543 | 127.0.0.1:18000 | Despliegue oficial de `supabase/supabase` copiado en `iso/apps/supabase` (ver `UPSTREAM.txt`) |
+| `univer` | Oficina: hoja de cálculo y documento en el navegador | 8090 | 127.0.0.1:18090 | `@univerjs/presets` 1.6.2 compilado con Vite 8.4.1 en `iso/apps/univer/web` |
+
+### TLS
+
+Todas las apps van cifradas con el mismo certificado que el Gateway (`openclaw-tls-cert`, ECDSA P-256 autofirmado;
+huella: `sudo openclaw-tls-cert --fingerprint`, también la imprime `enable`).
+
+- Web y API: los contenedores publican solo en `127.0.0.1`; nginx del sistema atiende el puerto de siempre con
+  TLS 1.3 (`/etc/nginx/sites-available/openclaw-app-<app>`, ajustes comunes en `snippets/openclaw-tls.conf` y
+  `snippets/openclaw-proxy.conf`). `enable` enlaza el sitio, valida con `nginx -t` (si falla lo retira) y recarga;
+  `disable` y `purge` lo quitan. Un `http://` al puerto TLS se redirige (301) a `https://`.
+- nginx fija `X-Forwarded-*` y `X-Real-IP` con la dirección real del cliente: desde la red ya no se puede
+  inyectar esa cabecera, y nadie llega a las apps sin pasar por TLS.
+- Postgres de Supabase (Supavisor, 5432 sesión / 6543 transacción): el tenant exige TLS y rechaza conexiones sin
+  cifrar (`ESSLREQUIRED`). Cliente: `sslmode=verify-ca sslrootcert=cert.pem` con el certificado copiado de
+  `/var/lib/openclaw-tls/cert.pem` (es autofirmado; `verify-full` solo valida con el nombre del equipo). Lo activan
+  `iso/apps/supabase/openclaw-tls.yml` y `openclaw-pooler.exs`, cargados con `COMPOSE_FILE` en el `.env`.
+- El navegador avisa la primera vez (certificado autofirmado): comparar la huella antes de aceptar.
+- Apps activadas con una versión anterior (http, puertos en todas las interfaces): `sudo openclaw-apps enable <app>`
+  las pasa a TLS sin tocar los secretos (URLs a `https://`, puertos a 127.0.0.1, `REQUIRE_HTTPS` en Invoice Ninja,
+  `PHX_HOST` con puerto en Engram para que CORS y WebSocket acepten el origen `https://IP:4000`).
 
 ### Uso
 
@@ -274,8 +294,12 @@ sudo openclaw-apps purge invoiceninja     # para y BORRA los datos (pide escribi
 ```
 
 - `enable` copia la plantilla a `/var/lib/openclaw-apps/<app>` (700), genera los secretos una sola vez en `.env`
-  (600, con `openssl rand`; Supabase con su propio `utils/generate-keys.sh`) y activa
-  `openclaw-app@<app>.service`, que hace `docker compose up --wait` al arrancar y `down` al apagar.
+  (600, con `openssl rand`; Supabase con su propio `utils/generate-keys.sh`), activa
+  `openclaw-app@<app>.service` (`docker compose up --wait` al arrancar, `down` al apagar), lo reinicia si ya
+  corría y abre su puerto TLS en nginx.
+- En una app ya creada, `init` y `enable` refrescan los archivos de la plantilla (compose, configuración); el
+  `.env` y los datos no se tocan. Cambios locales: `compose.override.yml` (Docker Compose lo carga y ninguna
+  plantilla lo trae).
 - `init` hace lo mismo sin arrancar nada (para revisar o ajustar la configuración antes).
 - Los secretos nunca se regeneran: perder `.env` de Engram (`ENCRYPTION_MASTER_KEY`) deja ilegibles sus notas
   cifradas. Copia de seguridad: `/var/lib/openclaw-apps/`.
@@ -296,9 +320,16 @@ sudo openclaw-apps purge invoiceninja     # para y BORRA los datos (pide escribi
 sudo iso/test-apps.sh                     # todas; o: sudo iso/test-apps.sh univer invoiceninja
 ```
 
-Arranca cada app como lo hace el sistema (`openclaw-apps init` + `docker compose up --wait`), comprueba sus
-respuestas HTTP (web, login correcto e incorrecto, API con y sin clave, Studio con y sin clave, health) y la borra
-con sus datos. Las claves se pasan a `curl` por un archivo de configuración, nunca por argumentos.
+Arranca cada app como lo hace el sistema (`openclaw-apps init` + `docker compose up --wait`) detrás de los mismos
+sitios nginx del sistema (en un contenedor `nginx` con red del host) y comprueba por HTTPS, verificando el
+certificado: web, login correcto e incorrecto, API con y sin clave, Studio con y sin clave, health; que la app solo
+se publica en 127.0.0.1; que `http://` se redirige; y en Supabase, que Postgres rechaza la conexión sin TLS y acepta
+`verify-ca`. Luego la borra con sus datos. Las claves se pasan a `curl` por un archivo de configuración y a `psql`
+por el entorno, nunca por argumentos. Necesita libres los puertos 4000, 8000, 8080 y 8090.
+
+`EXTRA_COMPOSE=<archivo>` añade un override a cada app (solo para entornos de prueba: CA de un proxy que
+intercepta TLS, límites de descriptores del host). Probado el 2026-12-07: Univer, Invoice Ninja y Supabase en
+verde; Engram no se pudo compilar en el entorno de prueba (sin acceso a los repositorios de paquetes de su imagen).
 
 ### CI
 
@@ -314,3 +345,5 @@ con sus datos. Las claves se pasan a `curl` por un archivo de configuración, nu
 
 `sudo openclaw-apps purge <app>` por app. Para quitar la capa entera del ISO: borrar `iso/apps`, `iso/test-apps.sh`,
 `openclaw-apps`, `openclaw-app@.service` y los paquetes `docker.io docker-compose-v2 git openssl` de `iso/build.sh`.
+Para volver a HTTP sin TLS (no recomendado): revertir el commit que añade `openclaw-app-*` y los puertos
+`127.0.0.1:*` en los compose.

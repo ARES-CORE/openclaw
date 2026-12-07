@@ -5,7 +5,7 @@
 # Clients pin the certificate by the SHA-256 fingerprint that `openclaw-tls-cert --fingerprint` prints.
 set -eu
 umask 077
-dir=/var/lib/openclaw-tls
+dir=${OPENCLAW_TLS_DIR:-/var/lib/openclaw-tls}
 fingerprint() {
   openssl x509 -in "$dir/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2
 }

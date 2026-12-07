@@ -123,12 +123,23 @@ install -m 0644 "$repo_root/MANUAL.md" "$repo_root/LICENSE" "$rootfs/usr/share/d
 in_root useradd --system --home-dir /var/lib/openclaw --no-create-home --shell /usr/sbin/nologin openclaw
 in_root systemctl enable openclaw-gateway.service systemd-networkd.service systemd-resolved.service \
   openclaw-tls.service nginx.service
-# nginx serves only the Gateway's TLS front; the distribution's default site (port 80) is dropped.
+# nginx serves only the TLS fronts (Gateway always, each optional app once enabled);
+# the distribution's default site (port 80) is dropped.
 rm -f "$rootfs/etc/nginx/sites-enabled/default"
 ln -sf ../sites-available/openclaw-gateway "$rootfs/etc/nginx/sites-enabled/openclaw-gateway"
-# Validate the nginx configuration with the packaged nginx and a throwaway certificate.
+# Validate the nginx configuration with the packaged nginx and a throwaway certificate: the Gateway
+# alone (the shipped state), then with every app front enabled (what openclaw-apps enable produces).
 in_root /usr/local/sbin/openclaw-tls-cert >/dev/null
 in_root nginx -t -q || die "nginx configuration test failed"
+app_fronts=("$rootfs"/etc/nginx/sites-available/openclaw-app-*)
+if [ ${#app_fronts[@]} -ne 4 ] || [ ! -f "${app_fronts[0]}" ]; then
+  die "expected 4 app TLS fronts, found ${#app_fronts[@]}"
+fi
+for front in "${app_fronts[@]}"; do
+  ln -sf "../sites-available/${front##*/}" "$rootfs/etc/nginx/sites-enabled/${front##*/}"
+done
+in_root nginx -t -q || die "nginx configuration test with the app fronts failed"
+rm -f "$rootfs"/etc/nginx/sites-enabled/openclaw-app-*
 rm -rf "$rootfs/var/lib/openclaw-tls"
 # Docker only runs once an app is enabled (openclaw-apps enable starts it).
 in_root systemctl disable docker.service docker.socket containerd.service

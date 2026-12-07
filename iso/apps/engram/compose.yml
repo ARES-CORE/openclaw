@@ -1,5 +1,5 @@
 # Engram (memory) — built from the owner's fork at a pinned commit.
-# Only port 4000 is published; Postgres, Qdrant and Ollama stay on the private network.
+# Only 127.0.0.1:14000 is published (the LAN reaches it over TLS on :4000 via nginx); Postgres, Qdrant and Ollama stay on the private network.
 name: engram
 services:
   engram:
@@ -12,7 +12,7 @@ services:
       QDRANT_URL: http://qdrant:6333
       OLLAMA_URL: http://ollama:11434
     ports:
-      - "4000:4000"
+      - "127.0.0.1:14000:4000"
     depends_on:
       postgres: { condition: service_healthy }
       qdrant: { condition: service_started }

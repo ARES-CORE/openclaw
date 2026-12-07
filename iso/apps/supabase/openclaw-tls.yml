@@ -1,0 +1,17 @@
+# OpenClaw: TLS for Postgres clients on the LAN (ports 5432 session / 6543 transaction).
+# Supavisor serves the system certificate (openclaw-tls-cert, ECDSA P-256) and the tenant refuses
+# connections without TLS. Loaded after docker-compose.yml through COMPOSE_FILE in .env.
+services:
+  supavisor:
+    volumes:
+      - ${OPENCLAW_TLS_DIR:-/var/lib/openclaw-tls}:/etc/openclaw-tls:ro
+      - ./openclaw-pooler.exs:/etc/pooler/openclaw-pooler.exs:ro,z
+    environment:
+      DOWNSTREAM_SERVER_ECDSA_CERT: /etc/openclaw-tls/cert.pem
+      DOWNSTREAM_SERVER_ECDSA_KEY: /etc/openclaw-tls/key.pem
+    command:
+      [
+        "/bin/sh",
+        "-c",
+        "/app/bin/migrate && /app/bin/supavisor eval \"$$(cat /etc/pooler/pooler.exs)\" && /app/bin/supavisor eval \"$$(cat /etc/pooler/openclaw-pooler.exs)\" && /app/bin/server"
+      ]

@@ -1,10 +1,12 @@
 #!/bin/bash
 # Optional services of the OpenClaw system, each a Docker Compose project run by openclaw-app@<name>.service.
+# Every app publishes its containers only on 127.0.0.1; the LAN reaches it over TLS through the host nginx
+# (sites-available/openclaw-app-<name>), with the same certificate as the Gateway (openclaw-tls-cert).
 #
 #   openclaw-apps list
 #   sudo openclaw-apps init <app>         copy the template and generate secrets once, without starting
-#   sudo openclaw-apps enable <app>       init, then start now and at every boot
-#   sudo openclaw-apps disable <app>      stop and do not start at boot (data is kept)
+#   sudo openclaw-apps enable <app>       init, then start now and at every boot, and open its TLS front
+#   sudo openclaw-apps disable <app>      close the TLS front, stop and do not start at boot (data is kept)
 #   sudo openclaw-apps status|logs <app>
 #   sudo openclaw-apps credentials <app>  print the generated logins
 #   sudo openclaw-apps purge <app>        stop and DELETE the app's data
@@ -13,6 +15,7 @@ umask 077
 
 TEMPLATES=${OPENCLAW_APPS_TEMPLATES:-/usr/share/openclaw/apps}
 STATE=${OPENCLAW_APPS_STATE:-/var/lib/openclaw-apps}
+NGINX=/etc/nginx
 APPS=(engram invoiceninja supabase univer)
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -23,7 +26,7 @@ describe() {
   case $1 in
     engram) echo "4000|memoria (Engram)" ;;
     invoiceninja) echo "8080|facturación (Invoice Ninja)" ;;
-    supabase) echo "8000|base de datos (Supabase: API y Studio; Postgres en 5432/6543)" ;;
+    supabase) echo "8000|base de datos (Supabase: API y Studio; Postgres TLS en 5432/6543)" ;;
     univer) echo "8090|oficina (Univer: hojas y documentos)" ;;
   esac
 }
@@ -36,6 +39,45 @@ host_addr() {
 
 rand_hex() { openssl rand -hex "$1"; }
 rand_b64() { openssl rand -base64 "$1" | tr -d '\n'; }
+
+# set_env <file> <key> <value>: replace the key's line, or append it when missing.
+set_env() {
+  local file=$1 key=$2 value=$3
+  if grep -q "^$key=" "$file"; then
+    sed -i "s|^$key=.*|$key=$value|" "$file"
+  else
+    printf '%s=%s\n' "$key" "$value" >> "$file"
+  fi
+}
+
+# Settings that put an app behind its TLS front. Idempotent: also moves a .env written by an
+# older version (plain http://, published on every interface) to https:// without touching secrets.
+tls_env() {
+  local app=$1 env=$STATE/$1/.env
+  case $app in
+    engram)
+      # Engram allows CORS and WebSocket origins built from each PHX_HOST entry as written, and the
+      # browser's origin carries the port (https://host:4000). The first entry stays bare: it is the
+      # canonical host for generated URLs, whose port comes from PHX_PORT.
+      local canon
+      canon=$(sed -n 's/^PHX_HOST=//p' "$env" | cut -d, -f1 | cut -d: -f1)
+      set_env "$env" PHX_HOST "${canon:-localhost},${canon:-localhost}:4000,localhost,localhost:4000"
+      set_env "$env" PHX_SCHEME https
+      set_env "$env" PHX_PORT 4000
+      ;;
+    invoiceninja)
+      sed -i 's|^APP_URL=http://|APP_URL=https://|' "$env"
+      set_env "$env" REQUIRE_HTTPS true
+      ;;
+    supabase)
+      sed -i -e 's|^SUPABASE_PUBLIC_URL=http://|SUPABASE_PUBLIC_URL=https://|' \
+             -e 's|^API_EXTERNAL_URL=http://|API_EXTERNAL_URL=https://|' "$env"
+      set_env "$env" API_GW_HTTP_PORT 127.0.0.1:18000
+      # Postgres (5432/6543) over TLS, required: openclaw-tls.yml next to the upstream compose file.
+      set_env "$env" COMPOSE_FILE docker-compose.yml:openclaw-tls.yml
+      ;;
+  esac
+}
 
 # Writes .env once; an existing .env (and so every secret) is never regenerated.
 generate_env() {
@@ -50,7 +92,7 @@ JWT_SECRET=$(rand_b64 48)
 ENCRYPTION_MASTER_KEY=$(rand_b64 32)
 POSTGRES_PASSWORD=$(rand_hex 24)
 PHX_HOST=$host,localhost
-PHX_SCHEME=http
+PHX_SCHEME=https
 PHX_PORT=4000
 AUTH_PROVIDER=local
 ENGRAM_DEFAULT_REGISTRATION_MODE=invite_only
@@ -66,11 +108,11 @@ EOF
       local db_pass root_pass admin_pass
       db_pass=$(rand_hex 24) root_pass=$(rand_hex 24) admin_pass=$(rand_hex 12)
       cat > "$dir/.env" <<EOF
-APP_URL=http://$host:8080
+APP_URL=https://$host:8080
 APP_KEY=base64:$(rand_b64 32)
 APP_ENV=production
 APP_DEBUG=false
-REQUIRE_HTTPS=false
+REQUIRE_HTTPS=true
 PDF_GENERATOR=snappdf
 TRUSTED_PROXIES=*
 CACHE_DRIVER=redis
@@ -100,8 +142,8 @@ EOF
       cp "$dir/env.template" "$dir/.env"
       (cd "$dir" && sh utils/generate-keys.sh --update-env >/dev/null && rm -f .env.old)
       sed -i \
-        -e "s|^SUPABASE_PUBLIC_URL=.*|SUPABASE_PUBLIC_URL=http://$host:8000|" \
-        -e "s|^API_EXTERNAL_URL=.*|API_EXTERNAL_URL=http://$host:8000/auth/v1|" \
+        -e "s|^SUPABASE_PUBLIC_URL=.*|SUPABASE_PUBLIC_URL=https://$host:8000|" \
+        -e "s|^API_EXTERNAL_URL=.*|API_EXTERNAL_URL=https://$host:8000/auth/v1|" \
         -e "s|^SITE_URL=.*|SITE_URL=http://$host:3000|" \
         "$dir/.env"
       local key
@@ -117,19 +159,50 @@ EOF
   chmod 600 "$dir/.env"
 }
 
+# Copies the template the first time. Later calls refresh the template's own files (compose files,
+# configuration) so an existing app follows the installed version; .env and data are never touched.
+# Local changes belong in compose.override.yml, which Docker Compose loads and no template contains.
 prepare() {
   local app=$1
-  [ -d "$STATE/$app" ] && return 0
+  if [ -d "$STATE/$app" ]; then
+    cp -a "$TEMPLATES/$app/." "$STATE/$app/"
+    return 0
+  fi
   install -d -m 0700 "$STATE"
   cp -a "$TEMPLATES/$app" "$STATE/$app.new"
   mv "$STATE/$app.new" "$STATE/$app"
+}
+
+# setup <app>: template, secrets and TLS settings.
+setup() {
+  prepare "$1"
+  generate_env "$1"
+  tls_env "$1"
+}
+
+# front_on <app>: open the app's TLS port in nginx; a configuration nginx rejects is rolled back.
+front_on() {
+  local link=$NGINX/sites-enabled/openclaw-app-$1
+  systemctl start openclaw-tls.service
+  ln -sfn "../sites-available/openclaw-app-$1" "$link"
+  if ! nginx -t -q; then
+    rm -f "$link"
+    die "nginx rechazó la configuración de $1; el puerto TLS no se abrió"
+  fi
+  systemctl enable nginx.service >/dev/null
+  systemctl reload-or-restart nginx.service
+}
+
+front_off() {
+  rm -f "$NGINX/sites-enabled/openclaw-app-$1"
+  if systemctl is-active --quiet nginx.service; then systemctl reload nginx.service; fi
 }
 
 cmd=${1:-list}
 app=${2:-}
 case $cmd in
   list)
-    printf '%-13s %-6s %-9s %s\n' APP PUERTO ESTADO DESCRIPCION
+    printf '%-13s %-6s %-9s %s\n' APP HTTPS ESTADO DESCRIPCION
     for a in "${APPS[@]}"; do
       IFS='|' read -r port desc <<<"$(describe "$a")"
       state=$(systemctl is-active "openclaw-app@$a.service" 2>/dev/null || true)
@@ -138,8 +211,7 @@ case $cmd in
     ;;
   init)
     need_root "$@"; known "$app"
-    prepare "$app"
-    generate_env "$app"
+    setup "$app"
     echo "$STATE/$app"
     ;;
   enable)
@@ -148,17 +220,20 @@ case $cmd in
       echo "aviso: sistema live; las imágenes y los datos viven en RAM y se pierden al apagar." >&2
     fi
     systemctl enable --now docker.service >/dev/null
-    prepare "$app"
-    generate_env "$app"
+    setup "$app"
     systemctl enable "openclaw-app@$app.service" >/dev/null
     echo "descargando y arrancando $app (la primera vez puede tardar varios minutos)..."
-    systemctl start "openclaw-app@$app.service"
+    # restart, not start: an app that is already running picks up the refreshed files and .env.
+    systemctl restart "openclaw-app@$app.service"
+    front_on "$app"
     IFS='|' read -r port desc <<<"$(describe "$app")"
-    echo "$desc activo: http://$(host_addr):$port"
+    echo "$desc activo: https://$(host_addr):$port"
+    echo "certificado (huella SHA-256): $(openclaw-tls-cert --fingerprint)"
     echo "credenciales: sudo openclaw-apps credentials $app"
     ;;
   disable)
     need_root "$@"; known "$app"
+    front_off "$app"
     systemctl disable --now "openclaw-app@$app.service"
     ;;
   status)
@@ -174,7 +249,7 @@ case $cmd in
     need_root "$@"; known "$app"
     [ -f "$STATE/$app/.env" ] || die "$app no está activada"
     case $app in
-      engram) echo "La primera cuenta que se registre en http://$(host_addr):4000 queda como administradora." ;;
+      engram) echo "La primera cuenta que se registre en https://$(host_addr):4000 queda como administradora." ;;
       invoiceninja) grep -E '^(IN_USER_EMAIL|IN_PASSWORD)=' "$STATE/$app/.env" ;;
       supabase) grep -E '^(DASHBOARD_USERNAME|DASHBOARD_PASSWORD|POSTGRES_PASSWORD|ANON_KEY|SERVICE_ROLE_KEY)=' "$STATE/$app/.env" ;;
       univer) echo "Sin cuentas: los documentos se guardan en el navegador." ;;
@@ -184,6 +259,7 @@ case $cmd in
     need_root "$@"; known "$app"
     read -r -p "Se BORRARÁN los datos de $app. Escribe '$app' para confirmar: " answer
     [ "$answer" = "$app" ] || die "cancelado"
+    front_off "$app"
     systemctl disable --now "openclaw-app@$app.service" 2>/dev/null || true
     if [ -d "$STATE/$app" ]; then
       (cd "$STATE/$app" && docker compose --env-file .env down -v --remove-orphans)
@@ -191,7 +267,7 @@ case $cmd in
     rm -rf "${STATE:?}/$app"
     ;;
   *)
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
