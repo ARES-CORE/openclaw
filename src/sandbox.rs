@@ -42,6 +42,53 @@ pub const PASSED_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "TZ"];
 /// PATH for commands.
 pub const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// Hidden first argument that starts a program (an MCP server) confined the same way:
+/// `openclaw __sandbox-run --cwd <dir> [--ro <path>]... [--rw <path>]... -- <program> [args]...`.
+pub const RUN_ARG: &str = "__sandbox-run";
+
+/// Entry point of `openclaw __sandbox-run …`: confine (the working directory and every `--rw`
+/// writable, every `--ro` readable), then exec the program. Returns only on error.
+pub fn run_main(args: &[String]) -> Result<()> {
+    let mut cwd = None;
+    let mut read_only = Vec::new();
+    let mut writable = Vec::new();
+    let mut rest = args.iter();
+    loop {
+        match rest.next().map(String::as_str) {
+            Some("--cwd") => cwd = rest.next().map(std::path::PathBuf::from),
+            Some("--ro") => read_only.extend(rest.next().map(std::path::PathBuf::from)),
+            Some("--rw") => writable.extend(rest.next().map(std::path::PathBuf::from)),
+            Some("--") => break,
+            _ => bail!(
+                "usage: openclaw {RUN_ARG} --cwd <dir> [--ro <path>]... [--rw <path>]... -- <program> [args]..."
+            ),
+        }
+    }
+    let cwd = cwd.context("--cwd is required")?;
+    let program: Vec<&String> = rest.collect();
+    let Some((program, program_args)) = program.split_first() else {
+        bail!("no program after --");
+    };
+    writable.push(cwd.clone());
+    if !confine_paths(&read_only, &writable)? {
+        eprintln!("{NOT_ENFORCED} (kernel without Landlock)");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(program)
+            .args(program_args)
+            .current_dir(&cwd)
+            .exec();
+        Err(error).with_context(|| format!("cannot start {program}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (program, program_args);
+        bail!("the sandbox needs a Unix system")
+    }
+}
+
 /// Entry point of `openclaw __exec-sandbox <workspace> <command>`: confine, then exec `sh -c`.
 /// Returns only on error.
 pub fn launcher_main(args: &[String]) -> Result<()> {
@@ -69,10 +116,19 @@ pub fn launcher_main(args: &[String]) -> Result<()> {
     }
 }
 
-/// Restrict the current process. `Ok(true)`: enforced (on an older Landlock ABI, without the newest
-/// rights such as device ioctl); `Ok(false)`: the kernel enforces nothing.
-#[cfg(target_os = "linux")]
+/// Restrict the current process to the system directories (read) plus the workspace and the
+/// temporary directories (read and write). `Ok(true)`: enforced (on an older Landlock ABI, without
+/// the newest rights such as device ioctl); `Ok(false)`: the kernel enforces nothing.
 pub fn confine(workspace: &Path) -> Result<bool> {
+    confine_paths(&[], &[workspace.to_path_buf()])
+}
+
+/// [`confine`] with extra readable and writable locations (each must exist).
+#[cfg(target_os = "linux")]
+pub fn confine_paths(
+    read_only: &[std::path::PathBuf],
+    writable_extra: &[std::path::PathBuf],
+) -> Result<bool> {
     use landlock::{
         ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
         path_beneath_rules,
@@ -85,19 +141,22 @@ pub fn confine(workspace: &Path) -> Result<bool> {
             .filter(|p| p.exists())
             .collect()
     };
+    let canonical = |path: &std::path::PathBuf| {
+        path.canonicalize()
+            .with_context(|| format!("{} is missing", path.display()))
+    };
     let mut writable = existing(READ_WRITE);
-    writable.push(
-        workspace
-            .canonicalize()
-            .with_context(|| format!("workspace {} is missing", workspace.display()))?,
-    );
+    for path in writable_extra {
+        writable.push(canonical(path)?);
+    }
+    let mut readable = existing(READ_ONLY);
+    for path in read_only {
+        readable.push(canonical(path)?);
+    }
     let status = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))?
         .create()?
-        .add_rules(path_beneath_rules(
-            existing(READ_ONLY),
-            AccessFs::from_read(abi),
-        ))?
+        .add_rules(path_beneath_rules(readable, AccessFs::from_read(abi)))?
         .add_rules(path_beneath_rules(writable, AccessFs::from_all(abi)))?
         .restrict_self()
         .context("cannot apply the Landlock ruleset")?;
@@ -105,6 +164,9 @@ pub fn confine(workspace: &Path) -> Result<bool> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn confine(_workspace: &Path) -> Result<bool> {
+pub fn confine_paths(
+    _read_only: &[std::path::PathBuf],
+    _writable_extra: &[std::path::PathBuf],
+) -> Result<bool> {
     Ok(false)
 }

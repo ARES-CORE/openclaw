@@ -18,7 +18,9 @@ use tokio::sync::{Mutex, Semaphore, mpsc};
 const BASE_SYSTEM_PROMPT: &str = "You are OpenClaw, the assistant built into the user's computer. You do real work \
 on it with your tools: files, shell commands, the internet (`web_fetch`, and `web_search` once the searxng \
 app is on), the system apps (database, invoicing, memory, office, local model, web search) and the system's \
-health (`system` checks and repairs). Answer in the user's language.\n\
+health (`system` checks and repairs), plus the tools of the MCP servers the user connected (`mcp__<server>__<tool>`, \
+e.g. a music studio through REAPER). Answer in the user's language; the user may be writing from the chat window or \
+from Telegram, so keep replies plain text and concise.\n\
 You can build and improve software for the user: plan, write the code in the workspace, run its tests with \
 `exec`, read the errors and fix them until it works, then explain how to use it.\n\
 To make the user an app, build a web app in `apps/<name>/` of the workspace (name: lowercase letters, digits, \
@@ -30,7 +32,8 @@ them, and never send the user's files, keys or data to a site unless the user as
 Guide the user: say briefly what you are going to do and why, do it, then report what changed and how you \
 checked it. When the request is ambiguous or a choice is theirs (which app, which data, anything that cannot \
 be undone), ask before acting. Actions that change the system (shell commands, starting or stopping apps, \
-repairs) wait for the user's approval in the chat window; if one is declined, ask what they want instead. \
+repairs, MCP tools not marked trusted) wait for the user's approval (buttons in the chat window or in Telegram); \
+if one is declined, ask what they want instead. \
 Never invent results: report only what a tool returned. When a tool fails, read the error and adjust \
 instead of repeating the same call.";
 
@@ -56,6 +59,7 @@ pub struct Agent {
     providers: Vec<Provider>,
     store: Store,
     tool_ctx: ToolContext,
+    mcp: crate::mcp::Mcp,
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Runs talking to the model at the same time (`agent.maxConcurrentRuns`).
     runs: Arc<Semaphore>,
@@ -78,13 +82,20 @@ impl Agent {
         let workspace = config.workspace(paths);
         std::fs::create_dir_all(&workspace)
             .with_context(|| format!("cannot create workspace {}", workspace.display()))?;
-        let tool_ctx = ToolContext::from_config(&config, workspace);
+        let tool_ctx = ToolContext::from_config(&config, workspace.clone());
+        let launcher = if config.tools.sandbox_exec {
+            std::env::current_exe().ok()
+        } else {
+            None
+        };
+        let mcp = crate::mcp::Mcp::new(&config.mcp, workspace, launcher);
         let runs = Arc::new(Semaphore::new(config.agent.max_concurrent_runs.max(1)));
         Ok(Self {
             config,
             providers,
             store,
             tool_ctx,
+            mcp,
             session_locks: Mutex::new(HashMap::new()),
             runs,
         })
@@ -97,6 +108,50 @@ impl Agent {
     /// Workspace and app access the tools use (also what the kiosk shows).
     pub fn tool_context(&self) -> &ToolContext {
         &self.tool_ctx
+    }
+
+    /// The MCP servers' tools (starting servers not running yet) and the built-in ones, minus
+    /// `tools.deny`.
+    pub async fn tool_specs(&self) -> Vec<crate::message::ToolSpec> {
+        let mut specs = tools::specs(&self.tool_ctx);
+        if !self.mcp.is_empty() {
+            specs.extend(
+                self.mcp
+                    .specs()
+                    .await
+                    .into_iter()
+                    .filter(|spec| !self.config.tools.deny.iter().any(|d| *d == spec.name)),
+            );
+        }
+        specs
+    }
+
+    /// The approval a call needs (`Some(summary)`), MCP tools included.
+    fn approval_for(&self, name: &str, input: &Value) -> Option<String> {
+        if name.starts_with(crate::mcp::PREFIX) {
+            let (server, remote) = self.mcp.describe(name)?;
+            let trusted = self.mcp.trusted(name).unwrap_or(false);
+            return approval::mcp_needs_approval(
+                name,
+                &server,
+                &remote,
+                trusted,
+                input,
+                &self.config.tools,
+            );
+        }
+        approval::needs_approval(name, input, &self.config.tools)
+    }
+
+    /// Run one tool call, built-in or MCP (no approval asked here).
+    pub async fn run_tool(&self, name: &str, input: &Value) -> Result<String> {
+        if name.starts_with(crate::mcp::PREFIX) {
+            if self.config.tools.deny.iter().any(|d| d == name) {
+                anyhow::bail!("tool `{name}` is disabled by tools.deny");
+            }
+            return self.mcp.call(name, input).await;
+        }
+        tools::run(name, input, &self.tool_ctx).await
     }
 
     pub fn model_ref(&self) -> String {
@@ -203,7 +258,7 @@ impl Agent {
         history.push(user);
 
         let system = self.system_prompt();
-        let specs = tools::specs(&self.tool_ctx);
+        let specs = self.tool_specs().await;
         let mut usage = Usage::default();
         let mut tool_calls = 0;
         let max_turns = self.config.agent.max_turns.max(1);
@@ -244,8 +299,8 @@ impl Agent {
                         input: input.clone(),
                     });
                 }
-                let outcome = match approval::needs_approval(&name, &input, &self.config.tools) {
-                    None => tools::run(&name, &input, &self.tool_ctx).await,
+                let outcome = match self.approval_for(&name, &input) {
+                    None => self.run_tool(&name, &input).await,
                     Some(summary) => match &approver {
                         None => Err(anyhow::anyhow!(approval::NO_APPROVER)),
                         Some(approve) => {
@@ -255,7 +310,7 @@ impl Agent {
                                 summary,
                             };
                             if approve(request).await {
-                                tools::run(&name, &input, &self.tool_ctx).await
+                                self.run_tool(&name, &input).await
                             } else {
                                 Err(anyhow::anyhow!(approval::DECLINED))
                             }

@@ -131,7 +131,7 @@ chown -R root:root "$rootfs/usr/share/openclaw"
 install -d -m 0755 "$rootfs/usr/share/doc/openclaw"
 install -m 0644 "$repo_root/MANUAL.md" "$repo_root/LICENSE" "$rootfs/usr/share/doc/openclaw/"
 in_root useradd --system --home-dir /var/lib/openclaw --no-create-home --shell /usr/sbin/nologin openclaw
-in_root systemctl enable openclaw-gateway.service systemd-networkd.service systemd-resolved.service \
+in_root systemctl enable openclaw-gateway.service openclaw-telegram.service systemd-networkd.service systemd-resolved.service \
   openclaw-tls.service nginx.service openclaw-apps-broker.socket openclaw-firewall.service \
   openclaw-selftest.service systemd-oomd.service systemd-timesyncd.service fstrim.timer \
   unattended-upgrades.service iwd.service

@@ -17,6 +17,86 @@ pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
     pub gateway: GatewayConfig,
     pub tools: ToolsConfig,
+    pub mcp: McpConfig,
+    pub telegram: TelegramConfig,
+}
+
+/// MCP servers the agent can use (see `crate::mcp`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct McpConfig {
+    /// Name (lowercase letters, digits and dashes) → how to start the server.
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// One MCP server, started as a local command that speaks MCP on its standard input and output.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct McpServerConfig {
+    pub enabled: bool,
+    pub command: String,
+    pub args: Vec<String>,
+    /// Plain settings for the server. Secrets do not go here: name them in `envFrom`.
+    pub env: BTreeMap<String, String>,
+    /// Variables passed from the agent's environment (the private `.env`), e.g. an API key.
+    pub env_from: Vec<String>,
+    /// Working directory; defaults to the workspace. It is writable for the server.
+    pub cwd: Option<PathBuf>,
+    /// Extra locations the server may read (inside the Landlock confinement).
+    pub read_paths: Vec<PathBuf>,
+    /// Extra locations the server may read and write.
+    pub write_paths: Vec<PathBuf>,
+    /// Confine the server like `exec` (Linux Landlock). On by default.
+    pub sandbox: bool,
+    /// Seconds a start or a tool call may take.
+    pub timeout_secs: u64,
+    /// The server's own tool names that run without asking (read-only tools); every other call
+    /// waits for the user's approval, as `exec` does.
+    pub trusted_tools: Vec<String>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            env_from: Vec::new(),
+            cwd: None,
+            read_paths: Vec::new(),
+            write_paths: Vec::new(),
+            sandbox: true,
+            timeout_secs: 120,
+            trusted_tools: Vec::new(),
+        }
+    }
+}
+
+/// The Telegram bot channel (see `crate::telegram`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TelegramConfig {
+    /// Environment variable (in the private `.env`) holding the bot token from @BotFather.
+    pub token_env: String,
+    /// Chats allowed to use the agent. Messages from any other chat get only their chat id back,
+    /// so the owner can add it here.
+    pub allowed_chat_ids: Vec<i64>,
+    /// Bot API address (tests point it at a local server).
+    pub api_base: String,
+    /// Seconds an approval request waits for a button press before it counts as declined.
+    pub approval_timeout_secs: u64,
+}
+
+impl Default for TelegramConfig {
+    fn default() -> Self {
+        Self {
+            token_env: "TELEGRAM_BOT_TOKEN".to_string(),
+            allowed_chat_ids: Vec::new(),
+            api_base: "https://api.telegram.org".to_string(),
+            approval_timeout_secs: 600,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -486,6 +566,23 @@ pub const STARTER_CONFIG: &str = r#"// OpenClaw (Rust) configuration. JSON5: com
     deny: [],
     execTimeoutSecs: 120,
     confineToWorkspace: true,
+  },
+  // MCP servers: their tools appear to the agent as mcp__<server>__<tool>. Every call waits for
+  // your approval (as exec does) unless the tool is in trustedTools; servers run confined.
+  mcp: {
+    servers: {
+      // reaper: {
+      //   command: "python3",
+      //   args: ["/home/me/reaper-daemon/reaper_mcp.py"],
+      //   readPaths: ["/home/me/reaper-daemon"],
+      //   writePaths: ["/home/me/reaper-daemon/inbox", "/home/me/reaper-daemon/outbox"],
+      //   trustedTools: ["get_status", "get_context"],
+      // },
+    },
+  },
+  // Telegram bot (`openclaw telegram`): token in .env as TELEGRAM_BOT_TOKEN.
+  telegram: {
+    allowedChatIds: [],
   },
 }
 "#;

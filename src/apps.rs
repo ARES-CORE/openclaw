@@ -137,12 +137,12 @@ pub fn specs(ctx: &AppsContext) -> Vec<ToolSpec> {
     let mut specs = Vec::new();
     if ctx.broker_socket.exists() {
         specs.push(ToolSpec {
-            name: "apps",
+            name: "apps".into(),
             description: "Manage the optional system apps: engram (memory), invoiceninja (invoicing), ollama \
                 (local model: your offline fallback), searxng (web search: gives you `web_search`), supabase \
                 (database), univer (office: sheets and documents in the browser). `list` shows each app and its \
                 state; `status` details one; `enable` installs and starts it (first time: several minutes) and \
-                gives this agent its own tool for it; `disable` stops it and keeps its data.",
+                gives this agent its own tool for it; `disable` stops it and keeps its data.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -153,13 +153,13 @@ pub fn specs(ctx: &AppsContext) -> Vec<ToolSpec> {
             }),
         });
         specs.push(ToolSpec {
-            name: "system",
+            name: "system".into(),
             description: "Diagnose or repair the whole operating system, not only OpenClaw. `check` reports \
                 failed services, core services (gateway, nginx, TLS, network, DNS), nginx config, certificate, \
                 disk and inode use, memory, time sync, interrupted package installs, apps that should be running, \
                 and file permissions, one line each (ok, warn, fail). `repair` fixes what it can (finishes \
                 package installs, frees disk, restores permissions, renews the certificate, restarts failed \
-                services and apps) and checks again. Run `check` first and explain the result to the user.",
+                services and apps) and checks again. Run `check` first and explain the result to the user.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -172,8 +172,8 @@ pub fn specs(ctx: &AppsContext) -> Vec<ToolSpec> {
     for app in &API_APPS {
         if access_file(ctx, app.tool).is_file() {
             specs.push(ToolSpec {
-                name: app.tool,
-                description: app.description,
+                name: app.tool.into(),
+                description: app.description.into(),
                 input_schema: request_schema(app),
             });
         }
@@ -515,7 +515,7 @@ mod tests {
             r#"{"baseUrl":"http://127.0.0.1:18000"}"#,
         )
         .unwrap();
-        let names: Vec<_> = specs(&ctx).iter().map(|s| s.name).collect();
+        let names: Vec<_> = specs(&ctx).iter().map(|s| s.name.to_string()).collect();
         assert_eq!(names, ["supabase"]);
     }
 
@@ -632,7 +632,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path());
         let listener = tokio::net::UnixListener::bind(&ctx.broker_socket).unwrap();
-        let names: Vec<_> = specs(&ctx).iter().map(|s| s.name).collect();
+        let names: Vec<_> = specs(&ctx).iter().map(|s| s.name.to_string()).collect();
         assert_eq!(names, ["apps", "system"]);
         let server = tokio::spawn(async move {
             let mut lines = Vec::new();

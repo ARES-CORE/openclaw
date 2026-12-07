@@ -1,5 +1,5 @@
 #!/bin/sh
-# Store a provider API key in the private .env without echoing it or putting it in argv.
+# Store a provider API key (or TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_CHAT_IDS) in the private .env without echoing it or putting it in argv.
 # /var/lib/openclaw belongs to the openclaw user, so the file is written as that user: root never
 # opens, creates or chowns anything there (a link planted there cannot redirect root's writes).
 set -eu
@@ -42,4 +42,6 @@ printf '%s\n' "$value" | runuser -u openclaw -- /bin/sh -c '
   sync "$state"
 ' openclaw-setkey "$var" "$state"
 systemctl restart openclaw-gateway
-echo "$var guardada en $state/.env (600); gateway reiniciado"
+# The bot starts once its token is there; it also reads the allowed chats from .env.
+systemctl restart openclaw-telegram || true
+echo "$var guardada en $state/.env (600); gateway y bot de Telegram reiniciados"
