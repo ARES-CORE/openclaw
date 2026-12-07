@@ -1,0 +1,38 @@
+#!/usr/sbin/nft -f
+# Inbound firewall of the OpenClaw system. Only its own table: Docker keeps its rules
+# (no "flush ruleset"). Loaded by openclaw-firewall.service.
+#
+# Open to the network: the Gateway (18789) and the TLS fronts of the optional apps
+# (4000 memory, 8000 database, 8080 invoicing, 8090 office, 5432/6543 Postgres over TLS).
+# Everything else that arrives unasked is dropped.
+
+table inet openclaw
+delete table inet openclaw
+
+table inet openclaw {
+  set tls_ports {
+    type inet_service
+    elements = { 18789, 4000, 8000, 8080, 8090, 5432, 6543 }
+  }
+
+  chain input {
+    type filter hook input priority filter; policy drop;
+
+    ct state established,related accept
+    ct state invalid drop
+    iifname "lo" accept
+
+    # Containers talk to the host on their own bridges.
+    iifname { "docker0", "br-*" } accept
+
+    # ICMP, rate limited; ICMPv6 is needed for neighbour discovery.
+    ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 20/second accept
+    ip6 nexthdr icmpv6 accept
+
+    # DHCP replies (IPv4 and IPv6).
+    udp sport 67 udp dport 68 accept
+    udp sport 547 udp dport 546 accept
+
+    tcp dport @tls_ports accept
+  }
+}

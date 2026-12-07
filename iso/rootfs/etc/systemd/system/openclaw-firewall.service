@@ -1,0 +1,17 @@
+[Unit]
+Description=OpenClaw inbound firewall (nftables table inet openclaw)
+Documentation=file:///usr/share/doc/openclaw/MANUAL.md
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/openclaw/firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/openclaw/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet openclaw
+
+[Install]
+WantedBy=sysinit.target

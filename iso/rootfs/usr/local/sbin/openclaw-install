@@ -9,13 +9,32 @@ die() { echo "error: $*" >&2; exit 1; }
 disk=${1:-}
 [ -n "$disk" ] || { lsblk -d -o NAME,SIZE,MODEL,TYPE | grep -v loop; die "indica el disco destino, p. ej. /dev/sda"; }
 [ -b "$disk" ] || die "$disk no es un dispositivo de bloque"
+# /dev/disk/by-id/... and other links resolve to the kernel name, so every check below sees the real disk.
+disk=$(realpath -e "$disk")
+[ "$(lsblk -dno TYPE "$disk")" = disk ] || [ "$(lsblk -dno TYPE "$disk")" = loop ] \
+  || die "$disk no es un disco entero (indica el disco, no una partición)"
+name=$(basename "$disk")
+# Nothing on the disk may be in use: mounted, swap, or under LVM/RAID/crypt.
+if lsblk -nro MOUNTPOINTS "$disk" | grep -q .; then
+  die "$disk tiene particiones montadas o en uso como swap; desmóntalas primero"
+fi
+for holder in /sys/class/block/"$name"/holders/* /sys/class/block/"$name"/*/holders/*; do
+  [ -e "$holder" ] || continue
+  die "$disk lo usa ${holder##*/} (LVM, RAID o cifrado); libéralo primero"
+done
 squash=""
 for candidate in /cdrom/casper/filesystem.squashfs /run/live/medium/casper/filesystem.squashfs; do
   [ -f "$candidate" ] && squash=$candidate && break
 done
 [ -n "$squash" ] || die "no encuentro filesystem.squashfs; arranca desde el ISO de OpenClaw"
-media_dev=$(findmnt -no SOURCE /cdrom 2>/dev/null || true)
-case "$media_dev" in "$disk"*) die "$disk es el medio de arranque";; esac
+for medium in /cdrom /run/live/medium; do
+  media_dev=$(findmnt -no SOURCE "$medium" 2>/dev/null || true)
+  if [ -z "$media_dev" ] || [ ! -b "$media_dev" ]; then continue; fi
+  media_disk=$(lsblk -no PKNAME "$media_dev" 2>/dev/null | head -n1)
+  if [ "$(realpath "$media_dev")" = "$disk" ] || [ "/dev/${media_disk:-none}" = "$disk" ]; then
+    die "$disk es el medio de arranque"
+  fi
+done
 # Exclusive lock on the device (the convention udev and systemd-repart honour) for the whole install.
 exec 9<"$disk"
 flock -n 9 || die "$disk está en uso por otra instalación o herramienta"
@@ -42,7 +61,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-part() { case "$disk" in *[0-9]) echo "${disk}p$1";; *) echo "${disk}$1";; esac; }
+# part <n>: the device of partition n, as the kernel lists it (sda3, nvme0n1p3, mmcblk0p3, loop0p3).
+part() {
+  local f
+  for f in /sys/class/block/"$name"/"$name"*/partition; do
+    if [ -f "$f" ] && [ "$(cat "$f")" = "$1" ]; then
+      echo "/dev/$(basename "$(dirname "$f")")"
+      return 0
+    fi
+  done
+  echo /dev/nonexistent
+}
 wipefs -a "$disk"
 sgdisk --zap-all "$disk"
 sgdisk -n1:1MiB:+1MiB -t1:EF02 -c1:bios \
@@ -69,7 +98,7 @@ for m in dev dev/pts proc sys run; do mount --bind "/$m" "$target/$m"; done
 # -p probes the device itself instead of the udev database, which is stale while the disk is locked.
 root_uuid=$(blkid -p -s UUID -o value "$(part 3)")
 esp_uuid=$(blkid -p -s UUID -o value "$(part 2)")
-[ -n "$root_uuid" ] && [ -n "$esp_uuid" ] || die "no se pudo leer el UUID de las particiones nuevas"
+if [ -z "$root_uuid" ] || [ -z "$esp_uuid" ]; then die "no se pudo leer el UUID de las particiones nuevas"; fi
 cat > "$target/etc/fstab" <<FSTAB
 UUID=$root_uuid /         ext4 defaults,errors=remount-ro 0 1
 UUID=$esp_uuid  /boot/efi vfat umask=0077                 0 2

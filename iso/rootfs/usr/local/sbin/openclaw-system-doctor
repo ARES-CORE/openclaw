@@ -18,7 +18,7 @@ ACCESS=${OPENCLAW_ACCESS_DIR:-/var/lib/openclaw-access}
 NGINX=/etc/nginx
 APPS=(engram invoiceninja supabase univer)
 CORE=(openclaw-gateway.service nginx.service openclaw-tls.service systemd-networkd.service
-      systemd-resolved.service openclaw-apps-broker.socket)
+      systemd-resolved.service openclaw-apps-broker.socket openclaw-firewall.service)
 # Units the repair may restart when they failed; any other failed unit is only reported.
 RESTARTABLE='^(openclaw-[a-z@.-]+|nginx|docker|containerd|systemd-(networkd|resolved|timesyncd|oomd)|systemd-zram-setup@zram0)\.(service|socket)$'
 
@@ -127,7 +127,8 @@ check_apps() {
 mode_is() { [ "$(stat -c '%a %U:%G' "$1" 2>/dev/null)" = "$2 $3" ]; }
 check_permissions() {
   local bad=() f
-  [ ! -e "$OPENCLAW_STATE/.env" ] || mode_is "$OPENCLAW_STATE/.env" 600 openclaw:openclaw || bad+=("$OPENCLAW_STATE/.env")
+  [ ! -L "$OPENCLAW_STATE/.env" ] || bad+=("$OPENCLAW_STATE/.env (enlace)")
+  [ ! -e "$OPENCLAW_STATE/.env" ] || [ -L "$OPENCLAW_STATE/.env" ] || mode_is "$OPENCLAW_STATE/.env" 600 openclaw:openclaw || bad+=("$OPENCLAW_STATE/.env")
   for f in "$APPS_STATE"/*/.env; do
     [ -e "$f" ] || continue
     mode_is "$f" 600 root:root || bad+=("$f")
@@ -180,8 +181,17 @@ repair() {
     break
   done
   # Secret files back to their owner only.
-  if [ -e "$OPENCLAW_STATE/.env" ] && ! mode_is "$OPENCLAW_STATE/.env" 600 openclaw:openclaw; then
-    chown openclaw:openclaw "$OPENCLAW_STATE/.env" && chmod 600 "$OPENCLAW_STATE/.env" && fixed permisos "$OPENCLAW_STATE/.env"
+  # The openclaw user owns its state directory, so root never chowns or chmods there: a link
+  # planted in place of .env would redirect the change to a system file. The fix runs as openclaw.
+  local env_file=$OPENCLAW_STATE/.env
+  if [ -L "$env_file" ]; then
+    say fail permisos "$env_file es un enlace simbólico; revísalo a mano"
+  elif [ -e "$env_file" ] && ! mode_is "$env_file" 600 openclaw:openclaw; then
+    if [ "$(stat -c %U "$env_file")" = openclaw ] && runuser -u openclaw -- chmod 600 "$env_file"; then
+      fixed permisos "$env_file"
+    else
+      say fail permisos "$env_file no pertenece a openclaw; revísalo a mano"
+    fi
   fi
   local f
   for f in "$APPS_STATE"/*/.env; do

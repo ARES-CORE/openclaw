@@ -27,7 +27,7 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: postgres:18.4
+    image: postgres:18.4@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
     environment:
       POSTGRES_USER: engram
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -42,13 +42,13 @@ services:
     restart: unless-stopped
 
   qdrant:
-    image: qdrant/qdrant:v1.17.1
+    image: qdrant/qdrant:v1.17.1@sha256:94728574965d17c6485dd361aa3c0818b325b9016dac5ea6afec7b4b2700865f
     volumes:
       - qdrant_data:/qdrant/storage
     restart: unless-stopped
 
   ollama:
-    image: ollama/ollama:0.40.19
+    image: ollama/ollama:0.40.19@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
     volumes:
       - ollama_data:/root/.ollama
     healthcheck:
@@ -59,7 +59,7 @@ services:
     restart: unless-stopped
 
   ollama-init:
-    image: ollama/ollama:0.40.19
+    image: ollama/ollama:0.40.19@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
     depends_on:
       ollama: { condition: service_healthy }
     environment:

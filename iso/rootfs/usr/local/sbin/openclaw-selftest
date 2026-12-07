@@ -1,0 +1,97 @@
+#!/bin/bash
+# Boot self-test of the OpenClaw system, run by openclaw-selftest.service when the kernel command line
+# has openclaw.selftest=1 (iso/test-boot.sh uses it). Prints one line per check and a final verdict
+# ("OPENCLAW-SELFTEST: PASS" or "FAIL") on the serial console. It changes nothing.
+set -uo pipefail
+export LC_ALL=C
+failed=0
+pass() { echo "selftest ok   $1: $2"; }
+fail() { echo "selftest FAIL $1: $2"; failed=$((failed + 1)); }
+as_openclaw() {
+  runuser -u openclaw -- env OPENCLAW_STATE_DIR=/var/lib/openclaw OPENCLAW_CONFIG_PATH=/etc/openclaw/openclaw.json "$@"
+}
+
+# This service is itself a boot job, so "is-system-running --wait" would wait for it: wait instead
+# until no other job is queued (5 minutes at most), then judge the boot.
+for _ in $(seq 1 150); do
+  others=$(systemctl list-jobs --no-legend --plain 2>/dev/null | grep -vc 'openclaw-selftest.service')
+  [ "$others" -eq 0 ] && break
+  sleep 2
+done
+failed_units=$(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}' | xargs)
+if [ -z "$failed_units" ] && systemctl is-active --quiet multi-user.target; then
+  pass boot "multi-user alcanzado, sin unidades fallidas"
+else
+  fail boot "unidades fallidas: ${failed_units:-ninguna}; multi-user: $(systemctl is-active multi-user.target)"
+fi
+
+# The Gateway answers through nginx (TLS) and serves the chat window.
+health=""
+for _ in $(seq 1 30); do
+  health=$(curl -s --insecure --noproxy '*' --max-time 5 https://127.0.0.1:18789/health || true)
+  [ -n "$health" ] && break
+  sleep 2
+done
+if [[ $health == *'"ok":true'* ]]; then pass gateway "$health"; else fail gateway "no /health: $health"; fi
+csp=$(curl -s --insecure --noproxy '*' --max-time 5 -o /dev/null -D - https://127.0.0.1:18789/ | tr -d '\r' \
+  | sed -n 's/^content-security-policy: //Ip')
+if [[ $csp == *"script-src 'self'"* ]]; then pass chat "ventana servida con CSP"; else fail chat "sin CSP: $csp"; fi
+
+# Whole-system doctor, as root and through the broker as the openclaw user (what the agent uses).
+doctor=$(/usr/local/sbin/openclaw-system-doctor check 2>&1)
+if grep -q '^fail ' <<<"$doctor"; then fail doctor "$(grep '^fail ' <<<"$doctor" | xargs)"; else pass doctor "sin fallos"; fi
+echo "$doctor" | sed 's/^/selftest      | /'
+broker=$(as_openclaw /usr/local/bin/openclaw tools call system --input '{"action":"check"}' 2>&1)
+if grep -q '^ok servicios' <<<"$broker"; then pass broker "system check como openclaw"; else fail broker "$broker"; fi
+apps=$(as_openclaw /usr/local/bin/openclaw tools call apps --input '{"action":"list"}' 2>&1)
+if grep -q '^supabase' <<<"$apps"; then pass apps "lista por el broker"; else fail apps "$apps"; fi
+if printf 'rm -rf /\n' | runuser -u openclaw -- sh -c 'cat | timeout 15 nc -U -q 5 /run/openclaw-apps.sock' 2>/dev/null \
+   | grep -q 'openclaw-apps-exit: 0'; then
+  fail broker-closed "aceptó una orden fuera de la lista"
+else
+  pass broker-closed "orden desconocida rechazada"
+fi
+
+# The exec sandbox (Landlock) is enforced: the workspace is writable, the Gateway token is out of reach.
+work=$(runuser -u openclaw -- mktemp -d /tmp/selftest.XXXXXX)
+out=$(as_openclaw /usr/local/bin/openclaw __exec-sandbox "$work" \
+  'echo hola > ok.txt && cat ok.txt && cat /var/lib/openclaw/gateway.token' 2>&1)
+if [[ $out == hola* ]] && [[ $out != *"not enforced"* ]] && [[ $out == *"Permission denied"* ]]; then
+  pass sandbox "Landlock activo"
+else
+  fail sandbox "$out"
+fi
+rm -rf "$work"
+# The same, inside the Gateway's own service sandbox (its properties, read from the unit), where the
+# agent's commands really run: Landlock must still apply under the syscall filter and read-only system.
+props=()
+while IFS= read -r line; do
+  [ -n "$line" ] && props+=(-p "$line")
+done < <(sed -n '/^\[Service\]/,/^\[/{/^\(NoNewPrivileges\|CapabilityBoundingSet\|ProtectSystem\|ProtectHome\|PrivateTmp\|PrivateDevices\|ProtectKernel[A-Za-z]*\|ProtectControlGroups\|ProtectClock\|ProtectHostname\|RestrictSUIDSGID\|RestrictRealtime\|RestrictNamespaces\|LockPersonality\|SystemCallArchitectures\|SystemCallFilter\|RestrictAddressFamilies\|UMask\)=/p}' \
+  /etc/systemd/system/openclaw-gateway.service)
+runuser -u openclaw -- mkdir -p /var/lib/openclaw/workspace
+out=$(systemd-run --quiet --wait --pipe --collect -p User=openclaw -p Group=openclaw \
+  -p ReadWritePaths=/var/lib/openclaw "${props[@]}" \
+  /usr/local/bin/openclaw __exec-sandbox /var/lib/openclaw/workspace \
+  'echo hola > selftest.txt && cat selftest.txt && rm selftest.txt && cat /var/lib/openclaw/gateway.token' 2>&1)
+if [[ $out == hola* ]] && [[ $out != *"not enforced"* ]] && [[ $out == *"Permission denied"* ]]; then
+  pass sandbox-servicio "Landlock activo dentro del servicio (${#props[@]} propiedades)"
+else
+  fail sandbox-servicio "$out"
+fi
+
+# Stability baseline.
+if nft list table inet openclaw >/dev/null 2>&1; then pass firewall "tabla inet openclaw"; else fail firewall "sin tabla"; fi
+if swapon --show=NAME --noheadings | grep -q zram; then pass zram "$(swapon --show=NAME,SIZE --noheadings | xargs)"; else fail zram "sin swap zram"; fi
+if systemctl is-active --quiet systemd-oomd.service; then pass oomd activo; else fail oomd inactivo; fi
+for unit in openclaw-firewall.service systemd-timesyncd.service openclaw-apps-broker.socket; do
+  if systemctl is-active --quiet "$unit"; then pass "$unit" activo; else fail "$unit" "$(systemctl is-active "$unit")"; fi
+done
+gw_sandbox=$(systemctl show -p ProtectSystem -p NoNewPrivileges openclaw-gateway.service | xargs)
+if [[ $gw_sandbox == *"NoNewPrivileges=yes"* ]] && [[ $gw_sandbox == *"ProtectSystem=strict"* ]]; then
+  pass gateway-unit "$gw_sandbox"
+else
+  fail gateway-unit "$gw_sandbox"
+fi
+
+if [ "$failed" -eq 0 ]; then echo "OPENCLAW-SELFTEST: PASS"; else echo "OPENCLAW-SELFTEST: FAIL ($failed)"; fi

@@ -1,0 +1,15 @@
+[Unit]
+Description=OpenClaw boot self-test (only with openclaw.selftest=1)
+ConditionKernelCommandLine=openclaw.selftest=1
+After=multi-user.target openclaw-gateway.service nginx.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/openclaw-selftest
+# The console (ttyS0 in iso/test-boot.sh) and the journal: a getty already holds ttyS0 itself.
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

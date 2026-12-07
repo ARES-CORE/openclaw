@@ -1,26 +1,45 @@
 #!/bin/sh
 # Store a provider API key in the private .env without echoing it or putting it in argv.
+# /var/lib/openclaw belongs to the openclaw user, so the file is written as that user: root never
+# opens, creates or chowns anything there (a link planted there cannot redirect root's writes).
 set -eu
 umask 077
 var=${1:-ANTHROPIC_API_KEY}
 case "$var" in *[!A-Z0-9_]*|"") echo "nombre de variable inválido: $var" >&2; exit 2;; esac
-env_file=/var/lib/openclaw/.env
+case "$var" in [0-9]*) echo "nombre de variable inválido: $var" >&2; exit 2;; esac
+[ "$(id -u)" = 0 ] || { echo "ejecuta con sudo" >&2; exit 1; }
+state=/var/lib/openclaw
 printf 'Valor para %s (no se mostrará): ' "$var"
 stty -echo 2>/dev/null || true
-IFS= read -r value
+IFS= read -r value || true
 stty echo 2>/dev/null || true
 echo
 [ -n "$value" ] || { echo "vacío; nada cambió" >&2; exit 1; }
+case "$value" in *[!\ -~]*) echo "el valor tiene caracteres no imprimibles; nada cambió" >&2; exit 1;; esac
 # One writer at a time: concurrent runs would each start from the same old file and drop a key.
 exec 9>/run/openclaw-setkey.lock
 flock 9
-tmp=$(mktemp /var/lib/openclaw/.env.XXXXXX)
-if [ -f "$env_file" ]; then
-  grep -v "^${var}=" "$env_file" > "$tmp" || true   # grep exits 1 when no other line remains
-fi
-printf '%s=%s\n' "$var" "$value" >> "$tmp"
-chown openclaw:openclaw "$tmp"
-chmod 600 "$tmp"
-mv "$tmp" "$env_file"
+# printf is a shell builtin: the value goes through a pipe, never through a command line.
+# shellcheck disable=SC2016 # the inner script expands its own variables
+printf '%s\n' "$value" | runuser -u openclaw -- /bin/sh -c '
+  set -eu
+  umask 077
+  var=$1 state=$2 env_file=$2/.env
+  IFS= read -r value
+  if [ -L "$env_file" ] || { [ -e "$env_file" ] && [ ! -f "$env_file" ]; }; then
+    echo "$env_file no es un archivo normal; nada cambió" >&2
+    exit 1
+  fi
+  tmp=$(mktemp "$state/.env.XXXXXX")
+  trap "rm -f \"\$tmp\"" EXIT
+  if [ -f "$env_file" ]; then
+    grep -v "^${var}=" "$env_file" > "$tmp" || true   # grep exits 1 when no other line remains
+  fi
+  printf "%s=%s\n" "$var" "$value" >> "$tmp"
+  sync "$tmp"
+  mv -f "$tmp" "$env_file"
+  trap - EXIT
+  sync "$state"
+' openclaw-setkey "$var" "$state"
 systemctl restart openclaw-gateway
-echo "$var guardada en $env_file (600); gateway reiniciado"
+echo "$var guardada en $state/.env (600); gateway reiniciado"

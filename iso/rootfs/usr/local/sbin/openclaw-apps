@@ -11,6 +11,7 @@
 #   sudo openclaw-apps credentials <app>  print the generated logins
 #   sudo openclaw-apps purge <app>        stop and DELETE the app's data
 #   sudo openclaw-apps grant|revoke <app> give OpenClaw its own API credential for the app, or take it away
+#                                         (a revoke stays until grant: enable does not undo it)
 #
 # OpenClaw (user openclaw) uses an app through <access dir>/<app>.json: the app's loopback URL and the
 # headers of a credential made for it (root:openclaw, 0640). enable grants, disable and purge revoke.
@@ -47,15 +48,35 @@ host_addr() {
 rand_hex() { openssl rand -hex "$1"; }
 rand_b64() { openssl rand -base64 "$1" | tr -d '\n'; }
 
-# set_env <file> <key> <value>: replace the key's line, or append it when missing.
+# replace_file <file>: stdin becomes <file> atomically and durably (temporary file in the same
+# root-only directory, fsync, rename, fsync of the directory), mode 600.
+replace_file() {
+  local file=$1 tmp
+  tmp=$(mktemp "$(dirname "$file")/.$(basename "$file").XXXXXX")
+  cat > "$tmp" || { rm -f "$tmp"; die "no se pudo escribir $file"; }
+  chmod 600 "$tmp"
+  sync "$tmp"
+  mv -f "$tmp" "$file"
+  sync "$(dirname "$file")"
+}
+
+# set_env <file> <key> <value>: replace the key's line, or append it when missing. The value goes
+# through the environment to awk, so no character in it can change the edit; a line break is refused.
 set_env() {
   local file=$1 key=$2 value=$3
-  if grep -q "^$key=" "$file"; then
-    sed -i "s|^$key=.*|$key=$value|" "$file"
-  else
-    printf '%s=%s\n' "$key" "$value" >> "$file"
-  fi
+  [[ $key =~ ^[A-Z_][A-Z0-9_]*$ ]] || die "clave inválida: $key"
+  [[ $value != *$'\n'* && $value != *$'\r'* ]] || die "valor inválido para $key"
+  KEY=$key VALUE=$value awk '
+    BEGIN { k = ENVIRON["KEY"]; v = ENVIRON["VALUE"]; done = 0 }
+    index($0, k "=") == 1 { print k "=" v; done = 1; next }
+    { print }
+    END { if (!done) print k "=" v }
+  ' "$file" | replace_file "$file"
 }
+
+# Marker left by `openclaw-apps revoke <app>`: an administrator took OpenClaw's access away, so
+# `enable` (which OpenClaw itself can run through the broker) does not grant it again.
+revoked_marker() { echo "$STATE/$1/.openclaw-revoked"; }
 
 # Settings that put an app behind its TLS front. Idempotent: also moves a .env written by an
 # older version (plain http://, published on every interface) to https:// without touching secrets.
@@ -73,13 +94,23 @@ tls_env() {
       set_env "$env" PHX_PORT 4000
       ;;
     invoiceninja)
-      sed -i 's|^APP_URL=http://|APP_URL=https://|' "$env"
+      local url
+      url=$(env_get invoiceninja APP_URL)
+      set_env "$env" APP_URL "${url/#http:\/\//https://}"
       set_env "$env" REQUIRE_HTTPS true
       ;;
     supabase)
-      sed -i -e 's|^SUPABASE_PUBLIC_URL=http://|SUPABASE_PUBLIC_URL=https://|' \
-             -e 's|^API_EXTERNAL_URL=http://|API_EXTERNAL_URL=https://|' "$env"
+      local key url
+      for key in SUPABASE_PUBLIC_URL API_EXTERNAL_URL; do
+        url=$(env_get supabase "$key")
+        set_env "$env" "$key" "${url/#http:\/\//https://}"
+      done
       set_env "$env" API_GW_HTTP_PORT 127.0.0.1:18000
+      # Accounts are made by the administrator (Studio, or the service_role API): nobody on the
+      # network can sign themselves up, and no address is trusted without confirmation.
+      set_env "$env" DISABLE_SIGNUP true
+      set_env "$env" ENABLE_EMAIL_AUTOCONFIRM false
+      set_env "$env" ENABLE_ANONYMOUS_USERS false
       # Postgres (5432/6543) over TLS, required: openclaw-tls.yml next to the upstream compose file.
       set_env "$env" COMPOSE_FILE docker-compose.yml:openclaw-tls.yml
       ;;
@@ -214,7 +245,7 @@ generate_env() {
   [ -f "$dir/.env" ] && return 0
   case $app in
     engram)
-      cat > "$dir/.env" <<EOF
+      replace_file "$dir/.env" <<EOF
 SECRET_KEY_BASE=$(rand_b64 48)
 JWT_SECRET=$(rand_b64 48)
 ENCRYPTION_MASTER_KEY=$(rand_b64 32)
@@ -235,7 +266,7 @@ EOF
     invoiceninja)
       local db_pass root_pass admin_pass
       db_pass=$(rand_hex 24) root_pass=$(rand_hex 24) admin_pass=$(rand_hex 12)
-      cat > "$dir/.env" <<EOF
+      replace_file "$dir/.env" <<EOF
 APP_URL=https://$host:8080
 APP_KEY=base64:$(rand_b64 32)
 APP_ENV=production
@@ -269,11 +300,9 @@ EOF
     supabase)
       cp "$dir/env.template" "$dir/.env"
       (cd "$dir" && sh utils/generate-keys.sh --update-env >/dev/null && rm -f .env.old)
-      sed -i \
-        -e "s|^SUPABASE_PUBLIC_URL=.*|SUPABASE_PUBLIC_URL=https://$host:8000|" \
-        -e "s|^API_EXTERNAL_URL=.*|API_EXTERNAL_URL=https://$host:8000/auth/v1|" \
-        -e "s|^SITE_URL=.*|SITE_URL=http://$host:3000|" \
-        "$dir/.env"
+      set_env "$dir/.env" SUPABASE_PUBLIC_URL "https://$host:8000"
+      set_env "$dir/.env" API_EXTERNAL_URL "https://$host:8000/auth/v1"
+      set_env "$dir/.env" SITE_URL "http://$host:3000"
       local key
       for key in POSTGRES_PASSWORD JWT_SECRET ANON_KEY SERVICE_ROLE_KEY DASHBOARD_PASSWORD SECRET_KEY_BASE \
                  VAULT_ENC_KEY PG_META_CRYPTO_KEY LOGFLARE_PUBLIC_ACCESS_TOKEN LOGFLARE_PRIVATE_ACCESS_TOKEN; do
@@ -281,10 +310,11 @@ EOF
       done
       ;;
     univer)
-      : > "$dir/.env"
+      replace_file "$dir/.env" </dev/null
       ;;
   esac
   chmod 600 "$dir/.env"
+  sync "$dir/.env"
 }
 
 # Copies the template the first time. Later calls refresh the template's own files (compose files,
@@ -364,9 +394,24 @@ case $cmd in
     echo "descargando y arrancando $app (la primera vez puede tardar varios minutos)..."
     # restart, not start: an app that is already running picks up the refreshed files and .env.
     systemctl restart "openclaw-app@$app.service"
-    front_on "$app"
-    # The app runs either way; without the credential OpenClaw only manages it (grant can be retried).
-    grant "$app" || echo "aviso: OpenClaw no recibió acceso a $app; reintenta: sudo openclaw-apps grant $app" >&2
+    if [ "$app" = engram ]; then
+      # A fresh Engram makes its first registered account the administrator: claim it on loopback
+      # before the network can reach it. Without the claim the TLS front stays closed.
+      (grant "$app") || die "engram no quedó con administrador; su puerto TLS sigue cerrado. Reintenta: sudo openclaw-apps enable engram"
+      if [ -e "$(revoked_marker "$app")" ]; then
+        revoke "$app"
+        echo "OpenClaw no recibe acceso a $app: un administrador lo revocó (sudo openclaw-apps grant $app lo devuelve)"
+      fi
+      front_on "$app"
+    else
+      front_on "$app"
+      if [ -e "$(revoked_marker "$app")" ]; then
+        echo "OpenClaw no recibe acceso a $app: un administrador lo revocó (sudo openclaw-apps grant $app lo devuelve)"
+      else
+        # The app runs either way; without the credential OpenClaw only manages it (grant can be retried).
+        (grant "$app") || echo "aviso: OpenClaw no recibió acceso a $app; reintenta: sudo openclaw-apps grant $app" >&2
+      fi
+    fi
     IFS='|' read -r port desc <<<"$(describe "$app")"
     echo "$desc activo: https://$(host_addr):$port"
     echo "certificado (huella SHA-256): $(openclaw-tls-cert --fingerprint)"
@@ -418,13 +463,19 @@ case $cmd in
   grant)
     need_root "$@"; known "$app"
     grant "$app"
+    rm -f "$(revoked_marker "$app")"
     ;;
   revoke)
     need_root "$@"; known "$app"
     revoke "$app"
+    if [ -d "$STATE/$app" ]; then
+      : > "$(revoked_marker "$app")"
+      sync "$STATE/$app"
+    fi
+    echo "OpenClaw ya no tiene acceso a $app (enable no se lo devuelve; sudo openclaw-apps grant $app sí)"
     ;;
   *)
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

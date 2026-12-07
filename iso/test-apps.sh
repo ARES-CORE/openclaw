@@ -130,6 +130,9 @@ header = \"Authorization: Bearer $service\"" https://127.0.0.1:8000/rest/v1/ &&
       expect "rest sin clave" 401 "" https://127.0.0.1:8000/rest/v1/ &&
       expect "studio sin clave" 401 "" https://127.0.0.1:8000/ &&
       expect "studio" 200 "$dashboard" https://127.0.0.1:8000/api/platform/profile &&
+      expect "registro público cerrado" 422 "header = \"apikey: $anon\"
+header = \"Content-Type: application/json\"" \
+        --data '{"email":"intruso@example.com","password":"Intruso-12345"}' https://127.0.0.1:8000/auth/v1/signup &&
       check_postgres_tls
       ;;
     engram)
@@ -197,6 +200,13 @@ check_access() {
     echo "  revoke: el acceso sigue"; return 1
   fi
   echo "  revoke: sin acceso"
+  # An administrator's revoke survives enable (OpenClaw can run enable through the broker); grant undoes it.
+  [ -e "$OPENCLAW_APPS_STATE/$app/.openclaw-revoked" ] || { echo "  revoke: sin marca"; return 1; }
+  if ! "$openclaw_apps" grant "$app" >/dev/null || [ -e "$OPENCLAW_APPS_STATE/$app/.openclaw-revoked" ] ||
+     [ ! -e "$file" ]; then
+    echo "  grant tras revoke: sin acceso"; return 1
+  fi
+  echo "  revoke persistente; grant lo devuelve"
 }
 
 # ports <app>: public TLS port and the loopback port its containers publish.
@@ -251,7 +261,7 @@ failed=()
 for app in "${apps[@]}"; do
   echo "== $app"
   dir=$("$openclaw_apps" init "$app")
-  if (cd "$dir" && compose up --detach --build --wait --wait-timeout 1800 --remove-orphans) && check "$app" \
+  if (cd "$dir" && compose up --detach --wait --wait-timeout 1800 --remove-orphans) && check "$app" \
      && check_exposure "$app" && check_access "$app"; then
     echo "  OK"
   else

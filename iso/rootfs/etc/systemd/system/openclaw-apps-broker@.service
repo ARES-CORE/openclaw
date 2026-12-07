@@ -10,3 +10,10 @@ StandardInput=socket
 StandardOutput=socket
 StandardError=journal
 TimeoutStartSec=3600
+# Root by design (it runs openclaw-apps and the system doctor); it still gets no private files of
+# people, no /tmp shared with them and no realtime or personality tricks.
+PrivateTmp=yes
+ProtectHome=read-only
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes

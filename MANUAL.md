@@ -40,9 +40,10 @@ Por defecto `~/.openclaw` (cambiar con `OPENCLAW_STATE_DIR`; config con `OPENCLA
 
 ```bash
 openclaw config init | path | show
-openclaw doctor                         # código de salida 1 si algo falla
+openclaw doctor                         # OpenClaw y todo el sistema; código de salida 1 si algo falla
+openclaw doctor --fix                   # repara el sistema (servicios, disco, permisos, certificado, apps)
 openclaw agent -m "texto" [-s sesion] [--model proveedor/modelo] [--json]
-openclaw chat [-s sesion]               # interactivo, Ctrl-D para salir
+openclaw chat [-s sesion]               # interactivo, Ctrl-D para salir; pide aprobación en la terminal
 openclaw sessions list | history <clave> | reset <clave>
 openclaw gateway run [--port N] [--bind IP]
 openclaw gateway token
@@ -64,22 +65,34 @@ providers: { local: { kind: "openai", baseUrl: "http://127.0.0.1:8000/v1", apiKe
 
 ## 6. Gateway
 
-- Mismo puerto para WebSocket y HTTP. Escucha en `127.0.0.1` por defecto.
-- Se niega a arrancar en una IP no local con `auth.mode = "none"`.
+- Mismo puerto para WebSocket, la ventana de chat (`/`, `/app.js`, `/app.css`) y HTTP. Escucha en
+  `127.0.0.1` por defecto.
+- Se niega a arrancar en una IP no local con `auth.mode = "none"`, y en una IP no local en texto plano
+  salvo `gateway.allowPlaintextLan: true` (en el ISO la red llega por nginx con TLS).
+- El WebSocket exige que `Origin`, si viene, sea el mismo host que `Host` (otra web abierta en el navegador
+  no puede usar el Gateway). Límites: 64 conexiones, 8 peticiones simultáneas por conexión, frames de 1 MiB,
+  cola de salida de 1024 frames (un cliente que no lee se desconecta), `agent.maxConcurrentRuns` (4) turnos
+  del agente a la vez. El token de `OPENCLAW_GATEWAY_TOKEN` debe tener 32 caracteres o más.
 - WebSocket: el servidor envía `connect.challenge`; el primer frame del cliente debe ser `connect`
   (`minProtocol`/`maxProtocol` que incluyan 4, `auth.token`); responde `hello-ok`. Métodos: `health`,
   `status`, `models.list`, `sessions.list`, `sessions.reset`, `chat.history`, `chat.send`
-  (`sessionKey`, `message`, `idempotencyKey`). Eventos: `tick`, `agent` (herramientas), `chat`
-  (`state: final | error`).
+  (`sessionKey`, `message`, `idempotencyKey`), `approval.resolve` (`id`, `approve`). Eventos: `tick`,
+  `agent` (herramientas), `chat` (`state: final | error`), `approval.request` (`id`, `tool`, `input`,
+  `summary`).
 - HTTP OpenAI (`gateway.http.chatCompletions: true`): `Authorization: Bearer <token>`. Sesión estable con
   la cabecera `x-openclaw-session-key` o el campo `user`.
-- Comparación de token en tiempo constante. Límite pre-handshake 64 KiB, posterior 25 MiB.
+- Comparación de token en tiempo constante. Límite pre-handshake 64 KiB, posterior 1 MiB. Los errores al
+  cliente se recortan a 300 caracteres; el detalle completo va al registro.
 
 ## 7. Seguridad
 
 - Las claves nunca van en la config, argumentos ni logs; `Debug` de `ResolvedModel` las oculta.
-- Herramientas de archivos confinadas al workspace, resolviendo enlaces simbólicos (`tools.confineToWorkspace`).
-- `exec` corre en el workspace con tiempo límite (`tools.execTimeoutSecs`) y mata el proceso al vencer.
+- Herramientas de archivos confinadas al workspace, resolviendo enlaces simbólicos (también los rotos) y solo
+  sobre archivos normales (`tools.confineToWorkspace`); `edit` hasta 8 MiB.
+- `exec` corre en un sandbox (sección 14): entorno vacío salvo una lista fija (las claves de API no llegan al
+  comando), Landlock (solo escribe en el workspace y en `/tmp`), su propio grupo de procesos (al vencer
+  `tools.execTimeoutSecs`, de 1 a 3600 s, muere el grupo entero) y salida limitada a 64 KB por flujo.
+- Aprobaciones (sección 14): `exec`, activar o parar apps y reparar el sistema esperan el "sí" del usuario.
 - Desactivar herramientas: `tools.deny: ["exec"]` (se ocultan al modelo y se rechazan si las pide).
 
 ## 8. Verificación y CI
@@ -87,7 +100,8 @@ providers: { local: { kind: "openai", baseUrl: "http://127.0.0.1:8000/v1", apiKe
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked   # 18 pruebas: unidades + punta a punta con modelo falso local y cliente WebSocket real
+cargo test --locked   # 33 pruebas: unidades, punta a punta (modelo falso, WebSocket real, aprobaciones,
+                      # Origin, cabeceras de la ventana) y el sandbox con el binario real (tests/sandbox.rs)
 cargo build --release
 ```
 
@@ -117,7 +131,7 @@ la idempotencia y el endpoint HTTP.
 ## 10. Pendiente respecto al OpenClaw original
 
 Streaming token a token, canales de mensajería, identidad de dispositivo y emparejamiento, roles `node`,
-Control UI web, plugins, memoria, cron, subagentes, compactación de contexto.
+plugins, cron, subagentes, compactación de contexto. (La ventana de chat web ya existe: sección 14.)
 
 ## 11. Reversa
 
@@ -412,3 +426,86 @@ rechaza en el broker.
 `docker.io docker-compose-v2 git openssl curl jq` de `iso/build.sh`.
 Para volver a HTTP sin TLS (no recomendado): revertir el commit que añade `openclaw-app-*` y los puertos
 `127.0.0.1:*` en los compose.
+
+## 14. Ventana de chat, aprobaciones, doctor del sistema y estabilidad
+
+### Ventana de chat (el puente con el usuario)
+`https://<IP>:18789/` (en el ISO; en desarrollo `http://127.0.0.1:18789/`). Se pega el token
+(`sudo openclaw-token`), queda solo en `sessionStorage` de esa pestaña. El agente guía, pregunta cuando algo es
+ambiguo y, antes de cambiar el sistema, muestra una tarjeta **Aprobar / Rechazar** con lo que hará. Selector de
+conversaciones, historial, herramientas en curso. Sin código en línea (CSP `script-src 'self'`), sin marcos
+(`X-Frame-Options: DENY`), sin caché; todo texto del modelo se pinta con `textContent`.
+
+### Aprobaciones
+- Siempre piden aprobación: `exec`, `apps` con `enable`/`disable`, `system` con `repair`, y lo que liste
+  `tools.requireApproval` (p. ej. `["write", "edit"]`).
+- `tools.autoApprove: true` quita las reglas integradas (no la lista propia). Solo para automatizaciones.
+- Sin respuesta en 15 minutos, conexión cerrada o sin nadie que pueda responder (`openclaw agent -m` sin
+  terminal, endpoint HTTP) = **no**; el modelo recibe la negativa y le pide al usuario qué hacer.
+
+### Doctor del sistema (no solo OpenClaw)
+`/usr/local/sbin/openclaw-system-doctor check|repair`, también por el broker (`doctor`, `repair`), la herramienta
+`system` del agente (`check` libre, `repair` con aprobación) y `openclaw doctor [--fix]`.
+
+| Revisa | Repara |
+|---|---|
+| unidades fallidas; servicios base (gateway, nginx, TLS, red, DNS, broker, firewall) | reinicia los que fallaron (lista cerrada) y arranca los base parados |
+| `nginx -t`, certificado TLS (`openclaw-tls-cert --check`) | quita frentes TLS huérfanos, regenera el certificado, recarga nginx |
+| disco e inodos de `/` y `/var` (aviso 85 %, fallo 95 %), memoria | journal a 200 MB, `apt-get clean`, caché de compilación e imágenes huérfanas de Docker |
+| reloj sincronizado | reinicia `systemd-timesyncd` |
+| `dpkg --audit` | `dpkg --configure -a` |
+| apps activadas que no corren | arranca Docker y reinicia las apps |
+| permisos de secretos (`.env` 600, accesos 640 root:openclaw) | los corrige; en `/var/lib/openclaw` lo hace como usuario `openclaw` y nunca sigue enlaces |
+
+Cada reparación queda en el journal: `journalctl -t openclaw-system-doctor`.
+
+### Sandbox de `exec`
+`openclaw __exec-sandbox <workspace> <comando>` (lo usa `exec`, `tools.sandboxExec: true` por defecto): Landlock
+(ABI v5) deja leer y ejecutar `/usr`, `/bin`, `/lib*`, `/etc`, `/opt`, `/proc`, `/sys` y escribir solo en el
+workspace, `/tmp`, `/var/tmp` y `/dev`. El token del Gateway, `.env`, la base SQLite y los archivos de acceso a las
+apps quedan fuera. Si el kernel no tiene Landlock lo avisa (`sandbox not enforced`). En el ISO además el servicio
+corre con `ProtectSystem=strict`, sin capacidades, filtro de syscalls, `TasksMax=512` y memoria limitada.
+
+### Estabilidad del sistema (ISO)
+- **zram** (`/etc/systemd/zram-generator.conf`): swap comprimida en RAM, mitad de la RAM hasta 8 GiB.
+- **systemd-oomd**: con la swap casi llena detiene el cgroup que más usa antes del OOM del kernel; el Gateway
+  tiene `ManagedOOMPreference=avoid`.
+- **journald**: 500 MB máximo, un mes. **Docker**: registros `local` rotados (5×20 MB), `live-restore`.
+- **Firewall** (`openclaw-firewall.service`, `/etc/openclaw/firewall.nft`): tabla propia `inet openclaw` (no toca
+  las de Docker); entrada cerrada salvo 18789, 4000, 8000, 8080, 8090, 5432, 6543, DHCP, ICMP y puentes de
+  Docker.
+- **Actualizaciones de seguridad** diarias (`unattended-upgrades`), sin reinicio automático.
+- `fstrim.timer`, `systemd-timesyncd`, sysctl endurecido (`/etc/sysctl.d/90-openclaw.conf`).
+- Imágenes de las apps fijadas por digest (`imagen:tag@sha256:…`); Engram se compila desde un commit fijo y
+  solo si falta su imagen.
+- No incluido (dicho tal cual): instantáneas btrfs con vuelta atrás desde GRUB al estilo Garuda; el disco
+  instalado usa ext4.
+
+### Autoprueba de arranque
+`SELFTEST=1 iso/test-boot.sh build/openclaw-*.iso bios` arranca el ISO con `openclaw.selftest=1`;
+`openclaw-selftest.service` comprueba arranque sin unidades fallidas, Gateway y ventana con CSP, doctor del sistema,
+broker como usuario `openclaw` (y que rechaza órdenes fuera de la lista), Landlock activo, firewall, zram, oomd y
+el endurecimiento del servicio, y escribe `OPENCLAW-SELFTEST: PASS|FAIL` en la consola serie.
+
+### Apps: cambios de seguridad
+- `sudo openclaw-apps revoke <app>` deja una marca: `enable` (que el agente puede pedir) no devuelve el acceso;
+  solo `sudo openclaw-apps grant <app>`.
+- Engram reclama su cuenta de administrador en loopback **antes** de abrir su puerto TLS; si no puede, el puerto
+  queda cerrado.
+- Supabase: registro público cerrado (`DISABLE_SIGNUP=true`, sin autoconfirmación ni anónimos); las cuentas las
+  crea el administrador (Studio o la API `service_role`).
+- `.env` de las apps se reescribe de forma atómica y durable; los valores pasan por el entorno (ningún carácter
+  altera la edición) y se rechazan saltos de línea.
+- `openclaw-setkey` escribe `/var/lib/openclaw/.env` como usuario `openclaw` (root no toca ese directorio).
+- `openclaw-install` resuelve `/dev/disk/by-id/…`, exige un disco entero, rechaza discos montados, en swap o bajo
+  LVM/RAID/cifrado, y localiza las particiones por el kernel (`sda3`, `nvme0n1p3`, `mmcblk0p3`).
+- Postgres de Supabase escucha en todas las interfaces (5432/6543) pero exige TLS (verificado).
+
+### Reversa
+- Ventana y aprobaciones: `tools.autoApprove: true` vuelve al comportamiento sin preguntas (no recomendado).
+- Sandbox: `tools.sandboxExec: false` (solo para depurar).
+- Firewall: `sudo systemctl disable --now openclaw-firewall` (borra la tabla).
+- zram: `sudo rm /etc/systemd/zram-generator.conf` y reiniciar; oomd: `sudo systemctl disable --now systemd-oomd`.
+- Revocación persistente de una app: `sudo openclaw-apps grant <app>`.
+- Todo el cambio: `git revert` de los commits de esta sección.
+

@@ -155,3 +155,42 @@
   app en un archivo root:grupo 0640, y herramientas que solo llegan a loopback, a prefijos de la API y con cabeceras
   permitidas. Se prueba con el binario real contra la app real (fila escrita y leída, factura creada), no solo con
   tests unitarios. Al comprobar una respuesta JSON no se asume su formato (Invoice Ninja la devuelve indentada).
+
+## 25. Root escribiendo en un directorio de otro usuario
+- **Error:** `openclaw-setkey` (root) creaba un temporal, hacía `chown` y leía `.env` dentro de
+  `/var/lib/openclaw`, que es del usuario `openclaw`; la reparación del doctor hacía `chown`/`chmod` del mismo
+  `.env`. Un enlace simbólico o un cambio del temporal en ese directorio redirigía la escritura o el `chown` de
+  root a un archivo del sistema (`/etc/shadow`).
+- **Causa raíz:** se razonó sobre el archivo y no sobre quién controla el directorio que lo contiene.
+- **Regla:** root no crea, lee ni cambia permisos en directorios de otro usuario: la operación corre como ese
+  usuario (`runuser -u`), y se rechazan enlaces y archivos que no sean normales. Se prueba con el ataque real
+  (enlace a `/etc/shadow`).
+
+## 26. `die` dentro de una función con `||`
+- **Error:** `grant "$app" || echo aviso` nunca mostraba el aviso: `die` hace `exit` y cerraba todo
+  `openclaw-apps enable` aunque la app ya corriera.
+- **Causa raíz:** `exit` en una función termina el script; `||` no lo captura.
+- **Regla:** una función que puede llamar `die` y cuyo fallo es tolerable se ejecuta en subshell:
+  `(grant "$app") || …`.
+
+## 27. Revocar y que el agente se lo devuelva solo
+- **Error:** `openclaw-apps revoke` quitaba el acceso, pero `enable` (que el agente puede pedir por el broker)
+  lo volvía a conceder.
+- **Causa raíz:** la revocación no dejaba estado; `enable` no distinguía "nunca concedido" de "quitado por el
+  administrador".
+- **Regla:** una decisión del administrador persiste como estado de root (marca) que las órdenes del agente
+  respetan; solo el administrador la deshace.
+
+## 28. Una app reclamable antes de tener dueño
+- **Error:** Engram abría su puerto TLS y después se reclamaba la cuenta de administrador: en ese intervalo
+  cualquiera en la red podía registrarse primero. Supabase dejaba el registro público abierto y autoconfirmado.
+- **Causa raíz:** el orden "arrancar, publicar, configurar" copiado de la instalación manual.
+- **Regla:** primero se asegura la app en loopback (dueño, registro cerrado) y solo después se publica.
+
+## 29. Ejecutar órdenes del modelo con el entorno y los permisos del servicio
+- **Error:** `exec` heredaba el entorno del Gateway (claves de API) y podía leer el token, `.env` y la base de
+  datos; un proceso en segundo plano sobrevivía al tiempo límite y la salida no tenía tope.
+- **Causa raíz:** se confinó a nivel de herramientas de archivos y no a nivel de proceso.
+- **Regla:** todo comando del modelo corre con entorno vacío salvo una lista, Landlock limitado al workspace,
+  grupo de procesos propio (se mata el grupo) y salida acotada; y cambiar el sistema exige aprobación del usuario
+  en la ventana de chat. Se prueba con el binario real que el token queda fuera de alcance.

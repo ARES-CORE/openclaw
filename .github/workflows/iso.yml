@@ -82,8 +82,8 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Boot live (BIOS)
-        run: sudo iso/test-boot.sh "$ISO" bios
+      - name: Boot live (BIOS) with the in-system self-test
+        run: sudo SELFTEST=1 iso/test-boot.sh "$ISO" bios
 
       - name: Boot live (UEFI)
         run: sudo iso/test-boot.sh "$ISO" uefi

@@ -107,6 +107,8 @@ packages=(
   grub-pc-bin grub-efi-amd64-bin grub2-common grub-common
   docker.io docker-compose-v2 git openssl nginx curl jq
   plymouth plymouth-label fonts-dejavu-core
+  # Stability baseline: compressed swap, early OOM handling, time, firewall, security updates.
+  systemd-zram-generator systemd-oomd systemd-timesyncd nftables unattended-upgrades netcat-openbsd
 )
 [ "$WITH_FIRMWARE" = 1 ] && packages+=(linux-firmware)
 in_root apt-get install -y -q --no-install-recommends "${packages[@]}"
@@ -122,7 +124,10 @@ install -d -m 0755 "$rootfs/usr/share/doc/openclaw"
 install -m 0644 "$repo_root/MANUAL.md" "$repo_root/LICENSE" "$rootfs/usr/share/doc/openclaw/"
 in_root useradd --system --home-dir /var/lib/openclaw --no-create-home --shell /usr/sbin/nologin openclaw
 in_root systemctl enable openclaw-gateway.service systemd-networkd.service systemd-resolved.service \
-  openclaw-tls.service nginx.service openclaw-apps-broker.socket
+  openclaw-tls.service nginx.service openclaw-apps-broker.socket openclaw-firewall.service \
+  openclaw-selftest.service systemd-oomd.service systemd-timesyncd.service fstrim.timer \
+  unattended-upgrades.service
+in_root nft -c -f /etc/openclaw/firewall.nft || die "firewall rules do not parse"
 # nginx serves only the TLS fronts (Gateway always, each optional app once enabled);
 # the distribution's default site (port 80) is dropped.
 rm -f "$rootfs/etc/nginx/sites-enabled/default"
@@ -218,7 +223,11 @@ log "boot files"
 install -m 0644 "$here/boot/grub.cfg" "$media/boot/grub/grub.cfg"
 echo "OpenClaw $VERSION $ARCH ($SUITE) $(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d)" > "$media/.disk/info"
 (cd "$media" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$WORK/sha256sums.txt")
+# casper-md5check verifies the medium at boot against md5sum.txt (Ubuntu's format); without it the
+# unit fails on every live boot and the system reports "degraded".
+(cd "$media" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > "$WORK/md5sum.txt")
 mv "$WORK/sha256sums.txt" "$media/sha256sums.txt"
+mv "$WORK/md5sum.txt" "$media/md5sum.txt"
 
 log "ISO $OUT"
 # Extra arguments go to "xorriso -as mkisofs" (no "--": after it xorriso would read native commands).

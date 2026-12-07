@@ -2,7 +2,7 @@
 name: invoiceninja
 services:
   app:
-    image: invoiceninja/invoiceninja-debian:5.14.1
+    image: invoiceninja/invoiceninja-debian:5.14.1@sha256:e1b63474b7d95268eb82430b78d759ca5872e8cf626d15cbb76e5d078c577f7f
     env_file: .env
     volumes:
       - app_public:/var/www/html/public
@@ -13,7 +13,7 @@ services:
     restart: unless-stopped
 
   nginx:
-    image: nginx:1.30.8-alpine
+    image: nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
     ports:
       - "127.0.0.1:18080:80"
     volumes:
@@ -25,7 +25,7 @@ services:
     restart: unless-stopped
 
   mysql:
-    image: mysql:8.4.13
+    image: mysql:8.4.13@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5
     environment:
       MYSQL_DATABASE: ${DB_DATABASE}
       MYSQL_USER: ${DB_USERNAME}
@@ -41,7 +41,7 @@ services:
     restart: unless-stopped
 
   redis:
-    image: redis:8.6.9-alpine
+    image: redis:8.6.9-alpine@sha256:3e3576123ca0856a7060fae01421178e45f9965ebff00b012a934b2f34995e00
     volumes:
       - redis_data:/data
     healthcheck:
