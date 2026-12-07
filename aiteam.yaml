@@ -1,7 +1,7 @@
 # AI Team OS 项目配置 — 开发团队模板
 project:
-  name: "dev-project"
-  description: "软件开发项目"
+  name: "opencliwso"
+  description: "OpenCLI WSO — servicio Rust/axum"
   language: "zh"
 
 defaults:
