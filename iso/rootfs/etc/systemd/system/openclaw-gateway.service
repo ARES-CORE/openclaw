@@ -16,15 +16,35 @@ RestartSec=3
 StateDirectory=openclaw
 StateDirectoryMode=0700
 UMask=0077
+# The agent's commands run inside this sandbox too (and inside Landlock, see MANUAL "Sandbox"):
+# the whole file system is read-only except the state directory and a private /tmp.
 NoNewPrivileges=yes
-ProtectSystem=full
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
 RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
 LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# A runaway command cannot take the machine with it.
+TasksMax=512
+MemoryHigh=75%
+MemoryMax=85%
+LimitNOFILE=65536
+# systemd-oomd stops other cgroups first under memory pressure.
+ManagedOOMPreference=avoid
 
 [Install]
 WantedBy=multi-user.target

@@ -41,6 +41,15 @@ impl std::fmt::Display for ProviderHttpError {
 
 impl std::error::Error for ProviderHttpError {}
 
+/// Whether another model may succeed where this one failed. A request the provider rejected as
+/// malformed (400, 413, 422) would fail the same way elsewhere, so it is not retried.
+pub fn worth_fallback(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<ProviderHttpError>() {
+        Some(http) => !matches!(http.status, 400 | 413 | 422),
+        None => true,
+    }
+}
+
 #[derive(Clone)]
 pub struct Provider {
     model: ResolvedModel,

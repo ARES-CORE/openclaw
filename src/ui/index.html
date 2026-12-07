@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenClaw</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main id="login" class="login" hidden>
+  <form id="login-form" class="card">
+    <h1>OpenClaw</h1>
+    <p>Pega el token del Gateway. En el equipo: <code>sudo -u openclaw openclaw gateway token</code></p>
+    <label for="token">Token</label>
+    <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+    <button type="submit">Conectar</button>
+    <p id="login-error" class="error" role="alert"></p>
+  </form>
+</main>
+
+<div id="app" class="app" hidden>
+  <header class="bar">
+    <strong>OpenClaw</strong>
+    <span id="model" class="muted"></span>
+    <span class="spacer"></span>
+    <label for="session" class="muted">Conversación</label>
+    <select id="session"></select>
+    <button id="new-session" type="button" class="ghost">Nueva</button>
+    <button id="kiosk-toggle" type="button" class="ghost" aria-controls="kiosk" aria-expanded="false">Apps</button>
+    <span id="status" class="status" aria-live="polite"></span>
+    <button id="logout" type="button" class="ghost">Salir</button>
+  </header>
+  <div class="main">
+    <section id="messages" class="messages" aria-live="polite"></section>
+    <aside id="kiosk" class="kiosk" hidden aria-label="Kiosko de apps">
+      <div class="kiosk-head">
+        <h2>Apps</h2>
+        <button id="kiosk-refresh" type="button" class="ghost">Actualizar</button>
+      </div>
+      <p id="kiosk-status" class="muted" aria-live="polite"></p>
+      <h3>Mis apps</h3>
+      <p class="muted">Las crea OpenClaw cuando se lo pides y las mejora cuando le dices qué cambiar.</p>
+      <div id="kiosk-mine" class="kiosk-list"></div>
+      <button id="kiosk-new" type="button" class="ghost">Pedir una app nueva</button>
+      <h3>Del sistema</h3>
+      <div id="kiosk-system" class="kiosk-list"></div>
+    </aside>
+  </div>
+  <form id="composer" class="composer">
+    <textarea id="input" rows="2" placeholder="Escribe lo que necesitas. Enter envía, Mayús+Enter nueva línea." required></textarea>
+    <button id="send" type="submit">Enviar</button>
+  </form>
+</div>
+</body>
+</html>

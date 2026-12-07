@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use openclaw::agent::{Agent, AgentEvent};
+use openclaw::approval::{ApprovalRequest, Approver};
 use openclaw::config::{self, AuthMode, Config, Paths};
 use openclaw::gateway;
 use openclaw::store::Store;
@@ -57,8 +58,30 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Check the install and explain how to fix problems.
-    Doctor,
+    /// Check OpenClaw and the whole system, and explain how to fix problems.
+    Doctor {
+        /// Repair the system (failed services, disk, permissions, certificate, apps), then check again.
+        #[arg(long)]
+        fix: bool,
+    },
+    /// List or run the agent's tools directly (no model involved).
+    Tools {
+        #[command(subcommand)]
+        command: ToolsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolsCommand {
+    /// Print the tools the agent can use right now.
+    List,
+    /// Run one tool and print its result; exits 1 when the tool fails.
+    Call {
+        name: String,
+        /// Tool input as a JSON object.
+        #[arg(long, default_value = "{}")]
+        input: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -92,6 +115,12 @@ enum ConfigCommand {
 }
 
 fn main() -> Result<()> {
+    // `exec` commands start through this binary, which confines itself and becomes `sh -c`.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(openclaw::sandbox::SANDBOX_ARG) {
+        openclaw::sandbox::launcher_main(&args[1..])?;
+        return Ok(());
+    }
     let cli = Cli::parse();
     let paths = Paths::resolve()?;
     // Before the runtime starts any threads: load secrets from the private `.env`.
@@ -116,6 +145,33 @@ fn open_agent(paths: &Paths, model: Option<&str>) -> Result<Agent> {
     let config = Config::load(paths)?;
     let store = Store::open(&paths.database)?;
     Agent::new(config, paths, store, model)
+}
+
+/// On a terminal, approvals are asked there; without one, nobody can approve and such actions are
+/// refused (the model is told to ask in the chat window).
+fn terminal_approver() -> Option<Approver> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    Some(Arc::new(|request: ApprovalRequest| {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                eprint!("  ? {}\n    ¿Aprobar? [s/N] ", request.summary);
+                let _ = std::io::stderr().flush();
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_err() {
+                    return false;
+                }
+                matches!(
+                    answer.trim().to_lowercase().as_str(),
+                    "s" | "si" | "sí" | "y" | "yes"
+                )
+            })
+            .await
+            .unwrap_or(false)
+        })
+    }))
 }
 
 fn print_events(mut rx: mpsc::UnboundedReceiver<AgentEvent>) -> tokio::task::JoinHandle<()> {
@@ -145,7 +201,9 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
             let agent = open_agent(&paths, model.as_deref())?;
             let (tx, rx) = mpsc::unbounded_channel();
             let printer = if json { None } else { Some(print_events(rx)) };
-            let outcome = agent.run_turn(&session, &message, Some(tx)).await;
+            let outcome = agent
+                .run_turn(&session, &message, Some(tx), terminal_approver())
+                .await;
             if let Some(printer) = printer {
                 let _ = printer.await;
             }
@@ -176,7 +234,9 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
                 }
                 let (tx, rx) = mpsc::unbounded_channel();
                 let printer = print_events(rx);
-                let outcome = agent.run_turn(&session, line, Some(tx)).await;
+                let outcome = agent
+                    .run_turn(&session, line, Some(tx), terminal_approver())
+                    .await;
                 let _ = printer.await;
                 match outcome {
                     Ok(outcome) => println!("{}\n", outcome.text),
@@ -201,7 +261,11 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
             if let Some(bind) = bind {
                 cfg.gateway.bind = bind;
             }
-            let ip = gateway::check_bind(&cfg.gateway.bind, cfg.gateway.auth.mode)?;
+            let ip = gateway::check_bind(
+                &cfg.gateway.bind,
+                cfg.gateway.auth.mode,
+                cfg.gateway.allow_plaintext_lan,
+            )?;
             let token = match cfg.gateway.auth.mode {
                 AuthMode::Token => Some(config::gateway_token(&paths)?),
                 AuthMode::None => None,
@@ -268,7 +332,34 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
                 }
             }
         },
-        Command::Doctor => {
+        Command::Tools { command } => {
+            let cfg = Config::load(&paths)?;
+            let workspace = cfg.workspace(&paths);
+            let ctx = openclaw::tools::ToolContext::from_config(&cfg, workspace);
+            match command {
+                ToolsCommand::List => {
+                    for spec in openclaw::tools::specs(&ctx) {
+                        println!("{}", spec.name);
+                    }
+                }
+                ToolsCommand::Call { name, input } => {
+                    let input: serde_json::Value =
+                        serde_json::from_str(&input).context("--input must be a JSON object")?;
+                    // `run` applies the agent's rules: denied and unknown tools are refused.
+                    std::fs::create_dir_all(&ctx.workspace).with_context(|| {
+                        format!("cannot create workspace {}", ctx.workspace.display())
+                    })?;
+                    match openclaw::tools::run(&name, &input, &ctx).await {
+                        Ok(output) => println!("{output}"),
+                        Err(error) => {
+                            eprintln!("error: {error:#}");
+                            return Ok(1);
+                        }
+                    }
+                }
+            }
+        }
+        Command::Doctor { fix } => {
             let checks = openclaw::doctor::run(&paths).await;
             let mut failed = 0;
             for check in &checks {
@@ -280,6 +371,40 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
                     if check.ok { "ok" } else { "!!" },
                     check.name,
                     check.detail
+                );
+            }
+            let ctx = openclaw::apps::AppsContext::from_config(
+                &Config::load(&paths).map(|c| c.tools).unwrap_or_default(),
+            );
+            if ctx.broker_socket.exists() {
+                let result = if fix {
+                    println!("-- reparando el sistema --");
+                    openclaw::apps::system_repair(&ctx).await
+                } else {
+                    openclaw::apps::system_check(&ctx).await
+                };
+                match result {
+                    Ok((body, code)) => {
+                        println!("{}", body.trim_end());
+                        if code != 0 {
+                            failed += 1;
+                        }
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        println!("[!!] system: {error:#}");
+                    }
+                }
+            } else if fix {
+                println!(
+                    "[!!] system: no system broker at {}; `--fix` repairs the OpenClaw OS only",
+                    ctx.broker_socket.display()
+                );
+                failed += 1;
+            } else {
+                println!(
+                    "[--] system: not checked (no system broker at {})",
+                    ctx.broker_socket.display()
                 );
             }
             return Ok(if failed == 0 { 0 } else { 1 });

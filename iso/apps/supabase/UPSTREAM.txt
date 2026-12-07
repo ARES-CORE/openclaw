@@ -6,3 +6,9 @@ env.template is upstream .env.example with these changes:
 - every secret is empty; openclaw-apps generates them with utils/generate-keys.sh on enable;
 - no SMTP server and email auto-confirm on (single-machine install without mail);
 - phone sign-up off; pooler tenant "openclaw"; unused proxy/certbot/Google values empty.
+
+OpenClaw additions (upstream files stay unmodified):
+- openclaw-tls.yml: Supavisor serves the system certificate (/var/lib/openclaw-tls) to Postgres clients and
+  runs openclaw-pooler.exs after pooler.exs; loaded through COMPOSE_FILE in .env.
+- openclaw-pooler.exs: sets enforce_ssl on the pooler tenant, so clients without TLS are refused.
+- openclaw-apps sets API_GW_HTTP_PORT=127.0.0.1:18000; the host nginx serves the API and Studio over TLS on :8000.

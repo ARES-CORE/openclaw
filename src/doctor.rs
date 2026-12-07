@@ -106,6 +106,12 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
                 (_, false) => "token will be generated on first `openclaw gateway run`".to_string(),
             },
         });
+        // Informational: apps are optional, so their absence is not a problem.
+        checks.push(Check {
+            name: "apps",
+            ok: true,
+            detail: crate::apps::summary(&crate::apps::AppsContext::from_config(&config.tools)),
+        });
     }
     if paths.database.exists() {
         let result = match Store::open(&paths.database) {

@@ -16,7 +16,8 @@ umask 022
 here=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$here/.." && pwd)
 
-SUITE=${SUITE:-noble}
+# Ubuntu 26.04 LTS: OpenSSL 3.5, so the TLS fronts negotiate the hybrid post-quantum X25519MLKEM768.
+SUITE=${SUITE:-resolute}
 MIRROR=${MIRROR:-http://archive.ubuntu.com/ubuntu}
 SECURITY_MIRROR=${SECURITY_MIRROR:-http://security.ubuntu.com/ubuntu}
 ARCH=amd64
@@ -71,8 +72,11 @@ rm -rf "$rootfs" "$media"
 mkdir -p "$rootfs" "$media/casper" "$media/boot/grub" "$media/repo" "$media/.disk" "$(dirname "$OUT")"
 
 log "debootstrap $SUITE from $MIRROR"
+# A host debootstrap older than the suite has no script for it; every Ubuntu release since 7.10 uses gutsy's.
+script=/usr/share/debootstrap/scripts/$SUITE
+[ -e "$script" ] || script=/usr/share/debootstrap/scripts/gutsy
 debootstrap --arch="$ARCH" --variant=minbase --components=main,restricted,universe \
-  "$SUITE" "$rootfs" "$MIRROR"
+  "$SUITE" "$rootfs" "$MIRROR" "$script"
 
 bind dev; bind dev/pts; bind proc; bind sys
 
@@ -98,15 +102,21 @@ log "install packages"
 in_root apt-get update -q
 kernel=$(in_root apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/{print $2; exit}')
 [ -n "$kernel" ] || die "cannot resolve the generic kernel package"
-modules_extra=${kernel/linux-image-/linux-modules-extra-}
+# Drivers for real hardware: linux-modules-extra-* up to 24.04; from 26.04 they ship in linux-modules-*.
+modules=${kernel/linux-image-/linux-modules-extra-}
+in_root apt-cache show "$modules" >/dev/null 2>&1 || modules=${kernel/linux-image-/linux-modules-}
 packages=(
-  "$kernel" "$modules_extra" casper initramfs-tools
+  "$kernel" "$modules" casper initramfs-tools
   systemd-sysv systemd-resolved udev kmod dbus
   iproute2 iputils-ping ca-certificates sudo less nano
   zstd util-linux gdisk dosfstools e2fsprogs squashfs-tools parted
   grub-pc-bin grub-efi-amd64-bin grub2-common grub-common
-  docker.io docker-compose-v2 git openssl nginx
+  docker.io docker-compose-v2 git openssl nginx curl jq
   plymouth plymouth-label fonts-dejavu-core
+  # Stability baseline: compressed swap, early OOM handling, time, firewall, security updates.
+  systemd-zram-generator systemd-oomd systemd-timesyncd nftables unattended-upgrades netcat-openbsd
+  # Wi-Fi (most cards also need WITH_FIRMWARE=1).
+  iwd wireless-regdb
 )
 [ "$WITH_FIRMWARE" = 1 ] && packages+=(linux-firmware)
 in_root apt-get install -y -q --no-install-recommends "${packages[@]}"
@@ -122,13 +132,27 @@ install -d -m 0755 "$rootfs/usr/share/doc/openclaw"
 install -m 0644 "$repo_root/MANUAL.md" "$repo_root/LICENSE" "$rootfs/usr/share/doc/openclaw/"
 in_root useradd --system --home-dir /var/lib/openclaw --no-create-home --shell /usr/sbin/nologin openclaw
 in_root systemctl enable openclaw-gateway.service systemd-networkd.service systemd-resolved.service \
-  openclaw-tls.service nginx.service
-# nginx serves only the Gateway's TLS front; the distribution's default site (port 80) is dropped.
+  openclaw-tls.service nginx.service openclaw-apps-broker.socket openclaw-firewall.service \
+  openclaw-selftest.service systemd-oomd.service systemd-timesyncd.service fstrim.timer \
+  unattended-upgrades.service iwd.service
+in_root nft -c -f /etc/openclaw/firewall.nft || die "firewall rules do not parse"
+# nginx serves only the TLS fronts (Gateway always, each optional app once enabled);
+# the distribution's default site (port 80) is dropped.
 rm -f "$rootfs/etc/nginx/sites-enabled/default"
 ln -sf ../sites-available/openclaw-gateway "$rootfs/etc/nginx/sites-enabled/openclaw-gateway"
-# Validate the nginx configuration with the packaged nginx and a throwaway certificate.
+# Validate the nginx configuration with the packaged nginx and a throwaway certificate: the Gateway
+# alone (the shipped state), then with every app front enabled (what openclaw-apps enable produces).
 in_root /usr/local/sbin/openclaw-tls-cert >/dev/null
 in_root nginx -t -q || die "nginx configuration test failed"
+app_fronts=("$rootfs"/etc/nginx/sites-available/openclaw-app-*)
+if [ ${#app_fronts[@]} -ne 4 ] || [ ! -f "${app_fronts[0]}" ]; then
+  die "expected 4 app TLS fronts, found ${#app_fronts[@]}"
+fi
+for front in "${app_fronts[@]}"; do
+  ln -sf "../sites-available/${front##*/}" "$rootfs/etc/nginx/sites-enabled/${front##*/}"
+done
+in_root nginx -t -q || die "nginx configuration test with the app fronts failed"
+rm -f "$rootfs"/etc/nginx/sites-enabled/openclaw-app-*
 rm -rf "$rootfs/var/lib/openclaw-tls"
 # Docker only runs once an app is enabled (openclaw-apps enable starts it).
 in_root systemctl disable docker.service docker.socket containerd.service
@@ -207,7 +231,11 @@ log "boot files"
 install -m 0644 "$here/boot/grub.cfg" "$media/boot/grub/grub.cfg"
 echo "OpenClaw $VERSION $ARCH ($SUITE) $(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d)" > "$media/.disk/info"
 (cd "$media" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$WORK/sha256sums.txt")
+# casper-md5check verifies the medium at boot against md5sum.txt (Ubuntu's format); without it the
+# unit fails on every live boot and the system reports "degraded".
+(cd "$media" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > "$WORK/md5sum.txt")
 mv "$WORK/sha256sums.txt" "$media/sha256sums.txt"
+mv "$WORK/md5sum.txt" "$media/md5sum.txt"
 
 log "ISO $OUT"
 # Extra arguments go to "xorriso -as mkisofs" (no "--": after it xorriso would read native commands).

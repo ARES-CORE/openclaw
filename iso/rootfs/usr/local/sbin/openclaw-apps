@@ -1,29 +1,45 @@
 #!/bin/bash
 # Optional services of the OpenClaw system, each a Docker Compose project run by openclaw-app@<name>.service.
+# Every app publishes its containers only on 127.0.0.1; the LAN reaches it over TLS through the host nginx
+# (sites-available/openclaw-app-<name>), with the same certificate as the Gateway (openclaw-tls-cert).
 #
 #   openclaw-apps list
 #   sudo openclaw-apps init <app>         copy the template and generate secrets once, without starting
-#   sudo openclaw-apps enable <app>       init, then start now and at every boot
-#   sudo openclaw-apps disable <app>      stop and do not start at boot (data is kept)
+#   sudo openclaw-apps enable <app>       init, then start now and at every boot, and open its TLS front
+#   sudo openclaw-apps disable <app>      close the TLS front, stop and do not start at boot (data is kept)
 #   sudo openclaw-apps status|logs <app>
 #   sudo openclaw-apps credentials <app>  print the generated logins
 #   sudo openclaw-apps purge <app>        stop and DELETE the app's data
+#   sudo openclaw-apps grant|revoke <app> give OpenClaw its own API credential for the app, or take it away
+#                                         (a revoke stays until grant: enable does not undo it)
+#
+# OpenClaw (user openclaw) uses an app through <access dir>/<app>.json: the app's loopback URL and the
+# headers of a credential made for it (root:openclaw, 0640). enable grants, disable and purge revoke.
+# OpenClaw starts and stops apps through openclaw-apps-broker (list, status, enable, disable only).
 set -euo pipefail
 umask 077
 
 TEMPLATES=${OPENCLAW_APPS_TEMPLATES:-/usr/share/openclaw/apps}
 STATE=${OPENCLAW_APPS_STATE:-/var/lib/openclaw-apps}
-APPS=(engram invoiceninja supabase univer)
+ACCESS=${OPENCLAW_ACCESS_DIR:-/var/lib/openclaw-access}
+ACCESS_GROUP=${OPENCLAW_ACCESS_GROUP:-openclaw}
+NGINX=/etc/nginx
+APPS=(engram invoiceninja ollama searxng supabase univer)
+# Apps only OpenClaw uses: published on loopback, with no TLS front for the LAN.
+LOCAL_ONLY=(ollama searxng)
 
 die() { echo "error: $*" >&2; exit 1; }
 need_root() { [ "$(id -u)" = 0 ] || die "ejecuta como root: sudo openclaw-apps $*"; }
 known() { local a; for a in "${APPS[@]}"; do [ "$a" = "$1" ] && return 0; done; die "app desconocida: $1 (${APPS[*]})"; }
+local_only() { local a; for a in "${LOCAL_ONLY[@]}"; do [ "$a" = "$1" ] && return 0; done; return 1; }
 
 describe() {
   case $1 in
     engram) echo "4000|memoria (Engram)" ;;
     invoiceninja) echo "8080|facturación (Invoice Ninja)" ;;
-    supabase) echo "8000|base de datos (Supabase: API y Studio; Postgres en 5432/6543)" ;;
+    ollama) echo "-|modelo local (Ollama): respaldo del agente sin internet" ;;
+    searxng) echo "-|buscador web del agente (SearXNG)" ;;
+    supabase) echo "8000|base de datos (Supabase: API y Studio; Postgres TLS en 5432/6543)" ;;
     univer) echo "8090|oficina (Univer: hojas y documentos)" ;;
   esac
 }
@@ -37,6 +53,214 @@ host_addr() {
 rand_hex() { openssl rand -hex "$1"; }
 rand_b64() { openssl rand -base64 "$1" | tr -d '\n'; }
 
+# replace_file <file>: stdin becomes <file> atomically and durably (temporary file in the same
+# root-only directory, fsync, rename, fsync of the directory), mode 600.
+replace_file() {
+  local file=$1 tmp
+  tmp=$(mktemp "$(dirname "$file")/.$(basename "$file").XXXXXX")
+  cat > "$tmp" || { rm -f "$tmp"; die "no se pudo escribir $file"; }
+  chmod 600 "$tmp"
+  sync "$tmp"
+  mv -f "$tmp" "$file"
+  sync "$(dirname "$file")"
+}
+
+# set_env <file> <key> <value>: replace the key's line, or append it when missing. The value goes
+# through the environment to awk, so no character in it can change the edit; a line break is refused.
+set_env() {
+  local file=$1 key=$2 value=$3
+  [[ $key =~ ^[A-Z_][A-Z0-9_]*$ ]] || die "clave inválida: $key"
+  [[ $value != *$'\n'* && $value != *$'\r'* ]] || die "valor inválido para $key"
+  KEY=$key VALUE=$value awk '
+    BEGIN { k = ENVIRON["KEY"]; v = ENVIRON["VALUE"]; done = 0 }
+    index($0, k "=") == 1 { print k "=" v; done = 1; next }
+    { print }
+    END { if (!done) print k "=" v }
+  ' "$file" | replace_file "$file"
+}
+
+# Marker left by `openclaw-apps revoke <app>`: an administrator took OpenClaw's access away, so
+# `enable` (which OpenClaw itself can run through the broker) does not grant it again.
+revoked_marker() { echo "$STATE/$1/.openclaw-revoked"; }
+
+# Settings that put an app behind its TLS front. Idempotent: also moves a .env written by an
+# older version (plain http://, published on every interface) to https:// without touching secrets.
+tls_env() {
+  local app=$1 env=$STATE/$1/.env
+  case $app in
+    engram)
+      # Engram allows CORS and WebSocket origins built from each PHX_HOST entry as written, and the
+      # browser's origin carries the port (https://host:4000). The first entry stays bare: it is the
+      # canonical host for generated URLs, whose port comes from PHX_PORT.
+      local canon
+      canon=$(sed -n 's/^PHX_HOST=//p' "$env" | cut -d, -f1 | cut -d: -f1)
+      set_env "$env" PHX_HOST "${canon:-localhost},${canon:-localhost}:4000,localhost,localhost:4000"
+      set_env "$env" PHX_SCHEME https
+      set_env "$env" PHX_PORT 4000
+      ;;
+    invoiceninja)
+      local url
+      url=$(env_get invoiceninja APP_URL)
+      set_env "$env" APP_URL "${url/#http:\/\//https://}"
+      set_env "$env" REQUIRE_HTTPS true
+      ;;
+    supabase)
+      local key url
+      for key in SUPABASE_PUBLIC_URL API_EXTERNAL_URL; do
+        url=$(env_get supabase "$key")
+        set_env "$env" "$key" "${url/#http:\/\//https://}"
+      done
+      set_env "$env" API_GW_HTTP_PORT 127.0.0.1:18000
+      # Accounts are made by the administrator (Studio, or the service_role API): nobody on the
+      # network can sign themselves up, and no address is trusted without confirmation.
+      set_env "$env" DISABLE_SIGNUP true
+      set_env "$env" ENABLE_EMAIL_AUTOCONFIRM false
+      set_env "$env" ENABLE_ANONYMOUS_USERS false
+      # Postgres (5432/6543) over TLS, required: openclaw-tls.yml next to the upstream compose file.
+      set_env "$env" COMPOSE_FILE docker-compose.yml:openclaw-tls.yml
+      ;;
+  esac
+}
+
+env_get() { sed -n "s/^$2=//p" "$STATE/$1/.env" | tail -n 1; }
+
+# api <method> <url> <headers> [body]: one request to an app on loopback. Headers (credentials included)
+# go to curl through a file descriptor and the body through stdin, never in argv. Sets HTTP and BODY.
+HTTP='' BODY=''
+api() {
+  local method=$1 url=$2 headers=$3 body=${4:-} out data=()
+  [ -z "$body" ] || data=(--data-binary @-)
+  out=$(curl -sS --noproxy '*' --max-time 60 -X "$method" -w '\n%{http_code}' "${data[@]}" \
+          -H @<(printf 'Accept: application/json\nContent-Type: application/json\n%s\n' "$headers") \
+          "$url" <<<"$body") || { HTTP=000 BODY=''; return 0; }
+  HTTP=${out##*$'\n'} BODY=${out%$'\n'*}
+}
+
+# wait_api <url> <headers>: until the app answers something other than "not up yet" (10 minutes at most).
+wait_api() {
+  local deadline=$(( $(date +%s) + 600 ))
+  while :; do
+    api GET "$1" "$2"
+    case $HTTP in 000|502|503|504) ;; *) return 0 ;; esac
+    [ "$(date +%s)" -lt "$deadline" ] || die "$1 no responde"
+    sleep 5
+  done
+}
+
+# write_access <app> <baseUrl> <headers json from env HEADERS>: publish <access>/<app>.json atomically
+# and durably (temporary file, fsync, rename, fsync of the directory).
+write_access() {
+  local app=$1 tmp
+  install -d -m 0750 -g "$ACCESS_GROUP" "$ACCESS"
+  tmp=$(mktemp "$ACCESS/.$app.XXXXXX")
+  BASE=$2 jq -n '{baseUrl: env.BASE, headers: (env.HEADERS | fromjson)}' > "$tmp"
+  chgrp "$ACCESS_GROUP" "$tmp"
+  chmod 0640 "$tmp"
+  sync "$tmp"
+  mv -f "$tmp" "$ACCESS/$app.json"
+  sync "$ACCESS"
+}
+
+revoke() { rm -f "$ACCESS/$1.json"; [ ! -d "$ACCESS" ] || sync "$ACCESS"; }
+
+grant_supabase() {
+  local key
+  key=$(env_get supabase SERVICE_ROLE_KEY)
+  [ -n "$key" ] || die "supabase sin SERVICE_ROLE_KEY"
+  wait_api http://127.0.0.1:18000/rest/v1/ "apikey: $key
+Authorization: Bearer $key"
+  [ "$HTTP" = 200 ] || die "supabase rechazó la clave service_role (HTTP $HTTP)"
+  KEY=$key HEADERS=$(jq -nc '{apikey: env.KEY, authorization: ("Bearer " + env.KEY)}') \
+    write_access supabase http://127.0.0.1:18000
+}
+
+# Invoice Ninja: a token named "openclaw" for the admin account, kept in .env and reused while valid.
+grant_invoiceninja() {
+  local base=http://127.0.0.1:18080/api/v1 xhr='X-Requested-With: XMLHttpRequest' token session login pass
+  wait_api "$base/ping" "$xhr"
+  token=$(env_get invoiceninja OPENCLAW_API_TOKEN)
+  if [ -n "$token" ]; then api GET "$base/ping" "$xhr
+X-API-TOKEN: $token"; fi
+  if [ -z "$token" ] || [ "$HTTP" != 200 ]; then
+    pass=$(env_get invoiceninja IN_PASSWORD)
+    login=$(EMAIL=$(env_get invoiceninja IN_USER_EMAIL) PASS=$pass jq -nc '{email: env.EMAIL, password: env.PASS}')
+    api POST "$base/login" "$xhr" "$login"
+    [ "$HTTP" = 200 ] || die "invoiceninja: login del administrador falló (HTTP $HTTP)"
+    session=$(jq -r '.data[0].token.token // empty' <<<"$BODY")
+    [ -n "$session" ] || die "invoiceninja: el login no devolvió token"
+    api POST "$base/tokens" "$xhr
+X-API-TOKEN: $session
+X-API-PASSWORD-BASE64: $(printf '%s' "$pass" | base64 -w0)" '{"name":"openclaw"}'
+    [ "$HTTP" = 200 ] || die "invoiceninja: no se pudo crear el token (HTTP $HTTP)"
+    token=$(jq -r '.data.token // empty' <<<"$BODY")
+    [ -n "$token" ] || die "invoiceninja: respuesta sin token"
+    set_env "$STATE/invoiceninja/.env" OPENCLAW_API_TOKEN "$token"
+  fi
+  TOKEN=$token HEADERS=$(jq -nc '{"x-api-token": env.TOKEN, "x-requested-with": "XMLHttpRequest"}') \
+    write_access invoiceninja http://127.0.0.1:18080
+}
+
+# Engram: the administrator account (claimed while the instance is still unclaimed) and an API key
+# named "openclaw" for it, both kept in .env; the key is reused while valid.
+grant_engram() {
+  local base=http://127.0.0.1:14000/api env=$STATE/engram/.env key session creds pending
+  [ -n "$(env_get engram ENGRAM_ADMIN_EMAIL)" ] || set_env "$env" ENGRAM_ADMIN_EMAIL admin@openclaw.local
+  [ -n "$(env_get engram ENGRAM_ADMIN_PASSWORD)" ] || set_env "$env" ENGRAM_ADMIN_PASSWORD "$(rand_hex 16)"
+  wait_api "$base/health" ""
+  key=$(env_get engram OPENCLAW_API_KEY)
+  if [ -n "$key" ]; then api GET "$base/me" "Authorization: Bearer $key"; fi
+  if [ -z "$key" ] || [ "$HTTP" != 200 ]; then
+    creds=$(EMAIL=$(env_get engram ENGRAM_ADMIN_EMAIL) PASS=$(env_get engram ENGRAM_ADMIN_PASSWORD) \
+      jq -nc '{email: env.EMAIL, password: env.PASS}')
+    api GET "$base/auth/bootstrap" ""
+    pending=$(jq -r '.bootstrap_pending // false' <<<"$BODY" 2>/dev/null || echo false)
+    if [ "$pending" = true ]; then
+      api POST "$base/auth/register" "" "$creds"
+      [ "$HTTP" = 201 ] || die "engram: no se pudo crear el administrador (HTTP $HTTP)"
+    else
+      api POST "$base/auth/login" "" "$creds"
+      [ "$HTTP" = 200 ] || die "engram ya tiene otro administrador; crea en Engram una clave de API y guárdala como OPENCLAW_API_KEY en $env, luego: sudo openclaw-apps grant engram"
+    fi
+    session=$(jq -r '.access_token // empty' <<<"$BODY")
+    [ -n "$session" ] || die "engram: sin sesión"
+    api POST "$base/api-keys" "Authorization: Bearer $session" '{"name":"openclaw"}'
+    [ "$HTTP" = 200 ] || [ "$HTTP" = 201 ] || die "engram: no se pudo crear la clave de API (HTTP $HTTP)"
+    key=$(jq -r '.key // empty' <<<"$BODY")
+    [ -n "$key" ] || die "engram: respuesta sin clave"
+    set_env "$env" OPENCLAW_API_KEY "$key"
+  fi
+  KEY=$key HEADERS=$(jq -nc '{authorization: ("Bearer " + env.KEY)}') write_access engram http://127.0.0.1:14000
+}
+
+grant() {
+  [ -f "$STATE/$1/.env" ] || die "$1 no está activada"
+  case $1 in
+    supabase) grant_supabase ;;
+    invoiceninja) grant_invoiceninja ;;
+    engram) grant_engram ;;
+    univer) return 0 ;;  # no server-side API: documents live in the browser
+    ollama) return 0 ;;  # the Gateway reaches it as the `ollama` provider (config agent.fallbacks)
+    searxng)
+      wait_api 'http://127.0.0.1:18888/search?q=openclaw&format=json' ''
+      [ "$HTTP" = 200 ] || die "searxng no respondió a la API JSON (HTTP $HTTP)"
+      HEADERS='{}' write_access searxng http://127.0.0.1:18888
+      ;;
+  esac
+  echo "OpenClaw tiene acceso a $1"
+}
+
+# Local model sized to this machine's memory (GiB of RAM): the weights must fit with room for the
+# system. Tags checked on ollama.com/library; OLLAMA_MODEL in .env can name any other.
+local_model() {
+  local gib
+  gib=$(awk '/^MemTotal:/{print int($2 / 1048576)}' /proc/meminfo)
+  if [ "$gib" -ge 30 ]; then echo qwen3.8:27b      # 18 GB, 256K context, tools
+  elif [ "$gib" -ge 15 ]; then echo gpt-oss:20b    # 14 GB, 128K context, tools
+  elif [ "$gib" -ge 10 ]; then echo mimo-v2.6:9b   # 6.6 GB, code and agents, tools
+  else echo qwen3.5:4b                             # 3.3 GB, tools
+  fi
+}
+
 # Writes .env once; an existing .env (and so every secret) is never regenerated.
 generate_env() {
   local app=$1 dir=$STATE/$1 host
@@ -44,13 +268,13 @@ generate_env() {
   [ -f "$dir/.env" ] && return 0
   case $app in
     engram)
-      cat > "$dir/.env" <<EOF
+      replace_file "$dir/.env" <<EOF
 SECRET_KEY_BASE=$(rand_b64 48)
 JWT_SECRET=$(rand_b64 48)
 ENCRYPTION_MASTER_KEY=$(rand_b64 32)
 POSTGRES_PASSWORD=$(rand_hex 24)
 PHX_HOST=$host,localhost
-PHX_SCHEME=http
+PHX_SCHEME=https
 PHX_PORT=4000
 AUTH_PROVIDER=local
 ENGRAM_DEFAULT_REGISTRATION_MODE=invite_only
@@ -65,12 +289,12 @@ EOF
     invoiceninja)
       local db_pass root_pass admin_pass
       db_pass=$(rand_hex 24) root_pass=$(rand_hex 24) admin_pass=$(rand_hex 12)
-      cat > "$dir/.env" <<EOF
-APP_URL=http://$host:8080
+      replace_file "$dir/.env" <<EOF
+APP_URL=https://$host:8080
 APP_KEY=base64:$(rand_b64 32)
 APP_ENV=production
 APP_DEBUG=false
-REQUIRE_HTTPS=false
+REQUIRE_HTTPS=true
 PDF_GENERATOR=snappdf
 TRUSTED_PROXIES=*
 CACHE_DRIVER=redis
@@ -99,11 +323,9 @@ EOF
     supabase)
       cp "$dir/env.template" "$dir/.env"
       (cd "$dir" && sh utils/generate-keys.sh --update-env >/dev/null && rm -f .env.old)
-      sed -i \
-        -e "s|^SUPABASE_PUBLIC_URL=.*|SUPABASE_PUBLIC_URL=http://$host:8000|" \
-        -e "s|^API_EXTERNAL_URL=.*|API_EXTERNAL_URL=http://$host:8000/auth/v1|" \
-        -e "s|^SITE_URL=.*|SITE_URL=http://$host:3000|" \
-        "$dir/.env"
+      set_env "$dir/.env" SUPABASE_PUBLIC_URL "https://$host:8000"
+      set_env "$dir/.env" API_EXTERNAL_URL "https://$host:8000/auth/v1"
+      set_env "$dir/.env" SITE_URL "http://$host:3000"
       local key
       for key in POSTGRES_PASSWORD JWT_SECRET ANON_KEY SERVICE_ROLE_KEY DASHBOARD_PASSWORD SECRET_KEY_BASE \
                  VAULT_ENC_KEY PG_META_CRYPTO_KEY LOGFLARE_PUBLIC_ACCESS_TOKEN LOGFLARE_PRIVATE_ACCESS_TOKEN; do
@@ -111,35 +333,83 @@ EOF
       done
       ;;
     univer)
-      : > "$dir/.env"
+      replace_file "$dir/.env" </dev/null
+      ;;
+    ollama)
+      echo "OLLAMA_MODEL=$(local_model)" | replace_file "$dir/.env"
+      ;;
+    searxng)
+      echo "SEARXNG_SECRET=$(rand_hex 32)" | replace_file "$dir/.env"
       ;;
   esac
   chmod 600 "$dir/.env"
+  sync "$dir/.env"
 }
 
+# Copies the template the first time. Later calls refresh the template's own files (compose files,
+# configuration) so an existing app follows the installed version; .env and data are never touched.
+# Local changes belong in compose.override.yml, which Docker Compose loads and no template contains.
 prepare() {
   local app=$1
-  [ -d "$STATE/$app" ] && return 0
+  if [ -d "$STATE/$app" ]; then
+    cp -a "$TEMPLATES/$app/." "$STATE/$app/"
+    return 0
+  fi
   install -d -m 0700 "$STATE"
   cp -a "$TEMPLATES/$app" "$STATE/$app.new"
   mv "$STATE/$app.new" "$STATE/$app"
 }
 
+# setup <app>: template, secrets and TLS settings.
+setup() {
+  prepare "$1"
+  generate_env "$1"
+  tls_env "$1"
+}
+
+# front_on <app>: open the app's TLS port in nginx; a configuration nginx rejects is rolled back.
+front_on() {
+  local link=$NGINX/sites-enabled/openclaw-app-$1
+  systemctl start openclaw-tls.service
+  ln -sfn "../sites-available/openclaw-app-$1" "$link"
+  if ! nginx -t -q; then
+    rm -f "$link"
+    die "nginx rechazó la configuración de $1; el puerto TLS no se abrió"
+  fi
+  systemctl enable nginx.service >/dev/null
+  systemctl reload-or-restart nginx.service
+}
+
+front_off() {
+  rm -f "$NGINX/sites-enabled/openclaw-app-$1"
+  if systemctl is-active --quiet nginx.service; then systemctl reload nginx.service; fi
+}
+
 cmd=${1:-list}
 app=${2:-}
+# One change at a time: OpenClaw (through the broker) and an administrator can act at once.
+case $cmd in
+  init|enable|disable|grant|revoke|purge)
+    need_root "$cmd" "$app"
+    install -d -m 0700 "$STATE"
+    exec 9>"$STATE/.lock"
+    flock -w 3600 9 || die "otra operación de openclaw-apps sigue en curso"
+    ;;
+esac
 case $cmd in
   list)
-    printf '%-13s %-6s %-9s %s\n' APP PUERTO ESTADO DESCRIPCION
+    printf '%-13s %-6s %-9s %-8s %s\n' APP HTTPS ESTADO OPENCLAW DESCRIPCION
     for a in "${APPS[@]}"; do
       IFS='|' read -r port desc <<<"$(describe "$a")"
       state=$(systemctl is-active "openclaw-app@$a.service" 2>/dev/null || true)
-      printf '%-13s %-6s %-9s %s\n' "$a" "$port" "${state:-inactive}" "$desc"
+      access=no
+      if [ -f "$ACCESS/$a.json" ]; then access=api; elif [ "$a" = univer ] || [ "$a" = ollama ]; then access=-; fi
+      printf '%-13s %-6s %-9s %-8s %s\n' "$a" "$port" "${state:-inactive}" "$access" "$desc"
     done
     ;;
   init)
     need_root "$@"; known "$app"
-    prepare "$app"
-    generate_env "$app"
+    setup "$app"
     echo "$STATE/$app"
     ;;
   enable)
@@ -148,17 +418,50 @@ case $cmd in
       echo "aviso: sistema live; las imágenes y los datos viven en RAM y se pierden al apagar." >&2
     fi
     systemctl enable --now docker.service >/dev/null
-    prepare "$app"
-    generate_env "$app"
+    setup "$app"
     systemctl enable "openclaw-app@$app.service" >/dev/null
     echo "descargando y arrancando $app (la primera vez puede tardar varios minutos)..."
-    systemctl start "openclaw-app@$app.service"
+    # restart, not start: an app that is already running picks up the refreshed files and .env.
+    systemctl restart "openclaw-app@$app.service"
+    if local_only "$app"; then
+      if [ -e "$(revoked_marker "$app")" ]; then
+        revoke "$app"
+        echo "OpenClaw no recibe acceso a $app: un administrador lo revocó (sudo openclaw-apps grant $app lo devuelve)"
+      else
+        (grant "$app") || echo "aviso: OpenClaw no recibió acceso a $app; reintenta: sudo openclaw-apps grant $app" >&2
+      fi
+      IFS='|' read -r _ desc <<<"$(describe "$app")"
+      echo "$desc activo (solo en este equipo)"
+      [ "$app" != ollama ] || echo "modelo $(env_get ollama OLLAMA_MODEL): se descarga en segundo plano (sudo openclaw-apps logs ollama)"
+      exit 0
+    fi
+    if [ "$app" = engram ]; then
+      # A fresh Engram makes its first registered account the administrator: claim it on loopback
+      # before the network can reach it. Without the claim the TLS front stays closed.
+      (grant "$app") || die "engram no quedó con administrador; su puerto TLS sigue cerrado. Reintenta: sudo openclaw-apps enable engram"
+      if [ -e "$(revoked_marker "$app")" ]; then
+        revoke "$app"
+        echo "OpenClaw no recibe acceso a $app: un administrador lo revocó (sudo openclaw-apps grant $app lo devuelve)"
+      fi
+      front_on "$app"
+    else
+      front_on "$app"
+      if [ -e "$(revoked_marker "$app")" ]; then
+        echo "OpenClaw no recibe acceso a $app: un administrador lo revocó (sudo openclaw-apps grant $app lo devuelve)"
+      else
+        # The app runs either way; without the credential OpenClaw only manages it (grant can be retried).
+        (grant "$app") || echo "aviso: OpenClaw no recibió acceso a $app; reintenta: sudo openclaw-apps grant $app" >&2
+      fi
+    fi
     IFS='|' read -r port desc <<<"$(describe "$app")"
-    echo "$desc activo: http://$(host_addr):$port"
+    echo "$desc activo: https://$(host_addr):$port"
+    echo "certificado (huella SHA-256): $(openclaw-tls-cert --fingerprint)"
     echo "credenciales: sudo openclaw-apps credentials $app"
     ;;
   disable)
     need_root "$@"; known "$app"
+    revoke "$app"
+    front_off "$app"
     systemctl disable --now "openclaw-app@$app.service"
     ;;
   status)
@@ -174,24 +477,47 @@ case $cmd in
     need_root "$@"; known "$app"
     [ -f "$STATE/$app/.env" ] || die "$app no está activada"
     case $app in
-      engram) echo "La primera cuenta que se registre en http://$(host_addr):4000 queda como administradora." ;;
+      engram)
+        if [ -n "$(env_get engram ENGRAM_ADMIN_EMAIL)" ]; then
+          grep -E '^(ENGRAM_ADMIN_EMAIL|ENGRAM_ADMIN_PASSWORD)=' "$STATE/$app/.env"
+        else
+          echo "La primera cuenta que se registre en https://$(host_addr):4000 queda como administradora."
+        fi
+        ;;
       invoiceninja) grep -E '^(IN_USER_EMAIL|IN_PASSWORD)=' "$STATE/$app/.env" ;;
       supabase) grep -E '^(DASHBOARD_USERNAME|DASHBOARD_PASSWORD|POSTGRES_PASSWORD|ANON_KEY|SERVICE_ROLE_KEY)=' "$STATE/$app/.env" ;;
       univer) echo "Sin cuentas: los documentos se guardan en el navegador." ;;
+      ollama|searxng) echo "Sin cuentas: solo escucha en 127.0.0.1 de este equipo." ;;
     esac
     ;;
   purge)
     need_root "$@"; known "$app"
     read -r -p "Se BORRARÁN los datos de $app. Escribe '$app' para confirmar: " answer
     [ "$answer" = "$app" ] || die "cancelado"
+    revoke "$app"
+    front_off "$app"
     systemctl disable --now "openclaw-app@$app.service" 2>/dev/null || true
     if [ -d "$STATE/$app" ]; then
       (cd "$STATE/$app" && docker compose --env-file .env down -v --remove-orphans)
     fi
     rm -rf "${STATE:?}/$app"
     ;;
+  grant)
+    need_root "$@"; known "$app"
+    grant "$app"
+    rm -f "$(revoked_marker "$app")"
+    ;;
+  revoke)
+    need_root "$@"; known "$app"
+    revoke "$app"
+    if [ -d "$STATE/$app" ]; then
+      : > "$(revoked_marker "$app")"
+      sync "$STATE/$app"
+    fi
+    echo "OpenClaw ya no tiene acceso a $app (enable no se lo devuelve; sudo openclaw-apps grant $app sí)"
+    ;;
   *)
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

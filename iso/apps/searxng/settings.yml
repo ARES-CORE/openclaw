@@ -1,0 +1,13 @@
+# OpenClaw: SearXNG defaults, plus the JSON format the agent reads. The instance listens only on loopback,
+# so the bot limiter (meant for public instances) is off; secret_key is set from SEARXNG_SECRET.
+use_default_settings: true
+general:
+  instance_name: OpenClaw
+search:
+  safe_search: 1
+  formats: [html, json]
+server:
+  limiter: false
+  public_instance: false
+  image_proxy: true
+  method: GET

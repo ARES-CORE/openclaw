@@ -24,21 +24,28 @@ pub struct Config {
 pub struct AgentConfig {
     /// `provider/model`, e.g. `anthropic/claude-sonnet-5-5` or `ollama/llama3.3`.
     pub model: String,
+    /// Models tried in order when the primary one cannot answer (unreachable, rate limited,
+    /// overloaded, key missing or rejected), e.g. `["ollama/qwen3.8:27b"]` for a local model.
+    pub fallbacks: Vec<String>,
     pub system_prompt: Option<String>,
     /// Working directory for tools. Defaults to `<state>/workspace`.
     pub workspace: Option<PathBuf>,
     pub max_turns: u32,
     pub max_tokens: u32,
+    /// Agent runs that may call the model at the same time (all sessions together).
+    pub max_concurrent_runs: usize,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             model: DEFAULT_MODEL.to_string(),
+            fallbacks: Vec::new(),
             system_prompt: None,
             workspace: None,
             max_turns: 24,
             max_tokens: 8192,
+            max_concurrent_runs: 4,
         }
     }
 }
@@ -66,6 +73,9 @@ pub struct GatewayConfig {
     pub port: u16,
     pub auth: GatewayAuth,
     pub http: GatewayHttp,
+    /// Allow a non-loopback bind. The Gateway speaks plain HTTP/WebSocket, so the token would cross
+    /// the network unencrypted: put a TLS front (nginx, as the ISO does) before it instead.
+    pub allow_plaintext_lan: bool,
 }
 
 impl Default for GatewayConfig {
@@ -75,6 +85,7 @@ impl Default for GatewayConfig {
             port: DEFAULT_PORT,
             auth: GatewayAuth::default(),
             http: GatewayHttp::default(),
+            allow_plaintext_lan: false,
         }
     }
 }
@@ -107,6 +118,18 @@ pub struct ToolsConfig {
     pub exec_timeout_secs: u64,
     /// Keep file tools inside the workspace.
     pub confine_to_workspace: bool,
+    /// Where `openclaw-apps` puts the per-app access files (system apps).
+    pub apps_access_dir: PathBuf,
+    /// Unix socket of the root apps broker.
+    pub apps_broker_socket: PathBuf,
+    /// Run `exec` commands confined by Landlock (Linux): workspace and temporary directories
+    /// writable, system directories read-only, the rest unreachable.
+    pub sandbox_exec: bool,
+    /// Tools whose every call needs the user's approval (besides the built-in rules for
+    /// `exec`, app management and system repair; see `crate::approval`).
+    pub require_approval: Vec<String>,
+    /// Built-in approval rules off (`exec`, app enable/disable, system repair run without asking).
+    pub auto_approve: bool,
 }
 
 impl Default for ToolsConfig {
@@ -115,6 +138,11 @@ impl Default for ToolsConfig {
             deny: Vec::new(),
             exec_timeout_secs: 120,
             confine_to_workspace: true,
+            apps_access_dir: PathBuf::from(crate::apps::DEFAULT_ACCESS_DIR),
+            apps_broker_socket: PathBuf::from(crate::apps::DEFAULT_BROKER_SOCKET),
+            sandbox_exec: true,
+            require_approval: Vec::new(),
+            auto_approve: false,
         }
     }
 }
@@ -345,6 +373,9 @@ pub fn load_env_file(path: &Path) -> Result<usize> {
     Ok(loaded)
 }
 
+/// Shortest Gateway token accepted from the environment (generated tokens are longer).
+pub const MIN_TOKEN_LEN: usize = 32;
+
 /// Return the Gateway shared token: `OPENCLAW_GATEWAY_TOKEN`, else the token file,
 /// else a freshly generated token persisted with mode 0600.
 ///
@@ -355,7 +386,14 @@ pub fn gateway_token(paths: &Paths) -> Result<String> {
     if let Ok(token) = std::env::var("OPENCLAW_GATEWAY_TOKEN")
         && !token.trim().is_empty()
     {
-        return Ok(token.trim().to_string());
+        let token = token.trim();
+        if token.len() < MIN_TOKEN_LEN {
+            bail!(
+                "OPENCLAW_GATEWAY_TOKEN must be at least {MIN_TOKEN_LEN} characters; \
+                 unset it to use the generated token"
+            );
+        }
+        return Ok(token.to_string());
     }
     if let Some(token) = read_token_file(&paths.gateway_token_file)? {
         return Ok(token);
@@ -428,6 +466,8 @@ pub const STARTER_CONFIG: &str = r#"// OpenClaw (Rust) configuration. JSON5: com
 {
   agent: {
     model: "anthropic/claude-sonnet-5-5",
+    // Tried in order when the model above cannot answer, e.g. a local model:
+    // fallbacks: ["ollama/qwen3.8:27b"],
     maxTurns: 24,
     maxTokens: 8192,
     // workspace: "/home/me/work",

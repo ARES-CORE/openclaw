@@ -1,0 +1,15 @@
+# TLS front for the optional app univer (oficina): the LAN uses https:// on :8090, the app's
+# containers publish only 127.0.0.1:18090. Enabled and removed by openclaw-apps.
+server {
+    listen 8090 ssl http2;
+    server_name _;
+    include snippets/openclaw-tls.conf;
+    client_max_body_size 1m;
+
+    location / {
+        proxy_pass http://127.0.0.1:18090;
+        include snippets/openclaw-proxy.conf;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+}

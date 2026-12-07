@@ -1,6 +1,12 @@
 // OpenClaw appliance config. API keys go in /var/lib/openclaw/.env (mode 600), never here.
 {
-  agent: { model: "anthropic/claude-sonnet-5-5", workspace: "/var/lib/openclaw/workspace" },
+  // The cloud model answers first; when it cannot (no internet, no key, rate limit, outage) the agent
+  // goes on with the local model of the ollama app (sudo openclaw-apps enable ollama), named `openclaw`.
+  agent: {
+    model: "anthropic/claude-sonnet-5-5",
+    fallbacks: ["ollama/openclaw"],
+    workspace: "/var/lib/openclaw/workspace",
+  },
   // Loopback only: the LAN reaches it through nginx on :18789 with TLS (wss://), so the
   // bearer token never crosses the network in clear text. Token auth stays mandatory.
   gateway: { bind: "127.0.0.1", port: 18790, auth: { mode: "token" }, http: { chatCompletions: false } },

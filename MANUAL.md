@@ -40,12 +40,15 @@ Por defecto `~/.openclaw` (cambiar con `OPENCLAW_STATE_DIR`; config con `OPENCLA
 
 ```bash
 openclaw config init | path | show
-openclaw doctor                         # código de salida 1 si algo falla
+openclaw doctor                         # OpenClaw y todo el sistema; código de salida 1 si algo falla
+openclaw doctor --fix                   # repara el sistema (servicios, disco, permisos, certificado, apps)
 openclaw agent -m "texto" [-s sesion] [--model proveedor/modelo] [--json]
-openclaw chat [-s sesion]               # interactivo, Ctrl-D para salir
+openclaw chat [-s sesion]               # interactivo, Ctrl-D para salir; pide aprobación en la terminal
 openclaw sessions list | history <clave> | reset <clave>
 openclaw gateway run [--port N] [--bind IP]
 openclaw gateway token
+openclaw tools list                     # herramientas que el agente puede usar ahora
+openclaw tools call <nombre> --input '<json>'   # una llamada directa, con las mismas reglas que el agente
 ```
 
 Registro: `OPENCLAW_LOG=debug openclaw gateway run`.
@@ -62,22 +65,34 @@ providers: { local: { kind: "openai", baseUrl: "http://127.0.0.1:8000/v1", apiKe
 
 ## 6. Gateway
 
-- Mismo puerto para WebSocket y HTTP. Escucha en `127.0.0.1` por defecto.
-- Se niega a arrancar en una IP no local con `auth.mode = "none"`.
+- Mismo puerto para WebSocket, la ventana de chat (`/`, `/app.js`, `/app.css`) y HTTP. Escucha en
+  `127.0.0.1` por defecto.
+- Se niega a arrancar en una IP no local con `auth.mode = "none"`, y en una IP no local en texto plano
+  salvo `gateway.allowPlaintextLan: true` (en el ISO la red llega por nginx con TLS).
+- El WebSocket exige que `Origin`, si viene, sea el mismo host que `Host` (otra web abierta en el navegador
+  no puede usar el Gateway). Límites: 64 conexiones, 8 peticiones simultáneas por conexión, frames de 1 MiB,
+  cola de salida de 1024 frames (un cliente que no lee se desconecta), `agent.maxConcurrentRuns` (4) turnos
+  del agente a la vez. El token de `OPENCLAW_GATEWAY_TOKEN` debe tener 32 caracteres o más.
 - WebSocket: el servidor envía `connect.challenge`; el primer frame del cliente debe ser `connect`
   (`minProtocol`/`maxProtocol` que incluyan 4, `auth.token`); responde `hello-ok`. Métodos: `health`,
   `status`, `models.list`, `sessions.list`, `sessions.reset`, `chat.history`, `chat.send`
-  (`sessionKey`, `message`, `idempotencyKey`). Eventos: `tick`, `agent` (herramientas), `chat`
-  (`state: final | error`).
+  (`sessionKey`, `message`, `idempotencyKey`), `approval.resolve` (`id`, `approve`). Eventos: `tick`,
+  `agent` (herramientas), `chat` (`state: final | error`), `approval.request` (`id`, `tool`, `input`,
+  `summary`).
 - HTTP OpenAI (`gateway.http.chatCompletions: true`): `Authorization: Bearer <token>`. Sesión estable con
   la cabecera `x-openclaw-session-key` o el campo `user`.
-- Comparación de token en tiempo constante. Límite pre-handshake 64 KiB, posterior 25 MiB.
+- Comparación de token en tiempo constante. Límite pre-handshake 64 KiB, posterior 1 MiB. Los errores al
+  cliente se recortan a 300 caracteres; el detalle completo va al registro.
 
 ## 7. Seguridad
 
 - Las claves nunca van en la config, argumentos ni logs; `Debug` de `ResolvedModel` las oculta.
-- Herramientas de archivos confinadas al workspace, resolviendo enlaces simbólicos (`tools.confineToWorkspace`).
-- `exec` corre en el workspace con tiempo límite (`tools.execTimeoutSecs`) y mata el proceso al vencer.
+- Herramientas de archivos confinadas al workspace, resolviendo enlaces simbólicos (también los rotos) y solo
+  sobre archivos normales (`tools.confineToWorkspace`); `edit` hasta 8 MiB.
+- `exec` corre en un sandbox (sección 14): entorno vacío salvo una lista fija (las claves de API no llegan al
+  comando), Landlock (solo escribe en el workspace y en `/tmp`), su propio grupo de procesos (al vencer
+  `tools.execTimeoutSecs`, de 1 a 3600 s, muere el grupo entero) y salida limitada a 64 KB por flujo.
+- Aprobaciones (sección 14): `exec`, activar o parar apps y reparar el sistema esperan el "sí" del usuario.
 - Desactivar herramientas: `tools.deny: ["exec"]` (se ocultan al modelo y se rechazan si las pide).
 
 ## 8. Verificación y CI
@@ -85,7 +100,8 @@ providers: { local: { kind: "openai", baseUrl: "http://127.0.0.1:8000/v1", apiKe
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked   # 18 pruebas: unidades + punta a punta con modelo falso local y cliente WebSocket real
+cargo test --locked   # 33 pruebas: unidades, punta a punta (modelo falso, WebSocket real, aprobaciones,
+                      # Origin, cabeceras de la ventana) y el sandbox con el binario real (tests/sandbox.rs)
 cargo build --release
 ```
 
@@ -115,7 +131,7 @@ la idempotencia y el endpoint HTTP.
 ## 10. Pendiente respecto al OpenClaw original
 
 Streaming token a token, canales de mensajería, identidad de dispositivo y emparejamiento, roles `node`,
-Control UI web, plugins, memoria, cron, subagentes, compactación de contexto.
+plugins, cron, subagentes, compactación de contexto. (La ventana de chat web ya existe: sección 14.)
 
 ## 11. Reversa
 
@@ -135,8 +151,9 @@ queda sin el ISO para reutilizarlo en otros proyectos.
 
 ### Base elegida
 
-Ubuntu 24.04 LTS (`noble`): soporte hasta 2029, kernel 6.8 con módulos extra para hardware real, `casper` para el
-arranque live. El binario de OpenClaw es estático (musl), así que no depende de la libc de la distribución:
+Ubuntu 26.04 LTS (`resolute`): soporte hasta 2031, kernel 7.0 con módulos extra para hardware real, `casper` para
+el arranque live, y OpenSSL 3.5, con el que nginx negocia TLS post-cuántico (ver §15). `SUITE=noble` sigue
+construyendo sobre 24.04 (OpenSSL 3.0: sin ML-KEM en los frentes TLS). El binario de OpenClaw es estático (musl), así que no depende de la libc de la distribución:
 cambiar de base (Debian `live-boot`, Alpine) solo toca `iso/build.sh`. En el entorno donde se construyó, solo el
 archivo de Ubuntu era accesible por red.
 
@@ -254,12 +271,32 @@ disco con otro sistema. Para descartar la rama: `git branch -D ares/openclaw-iso
 Cada app es un proyecto Docker Compose con versiones fijadas. El ISO trae las plantillas en
 `/usr/share/openclaw/apps`; no arranca ninguna hasta que se activa. Docker también queda apagado hasta entonces.
 
-| App | Qué es | Puerto | Origen |
-|---|---|---|---|
-| `engram` | Memoria (notas markdown con búsqueda semántica, MCP) | 4000 | Fork `sapplopez57-eng/engram` en el commit `fef5dc2b7ff8`, compilado en el equipo |
-| `invoiceninja` | Facturación | 8080 | Imagen `invoiceninja/invoiceninja-debian:5.14.1`, MySQL 8.4.13, Redis 8.6.9 |
-| `supabase` | Base de datos (Postgres 17, API REST, auth, storage, Studio) | 8000; Postgres 5432/6543 | Despliegue oficial de `supabase/supabase` copiado en `iso/apps/supabase` (ver `UPSTREAM.txt`) |
-| `univer` | Oficina: hoja de cálculo y documento en el navegador | 8090 | `@univerjs/presets` 1.6.2 compilado con Vite 8.4.1 en `iso/apps/univer/web` |
+| App | Qué es | HTTPS en la red | Solo local (contenedores) | Origen |
+|---|---|---|---|---|
+| `engram` | Memoria (notas markdown con búsqueda semántica, MCP) | 4000 | 127.0.0.1:14000 | Fork `sapplopez57-eng/engram` en el commit `fef5dc2b7ff8`, compilado en el equipo |
+| `invoiceninja` | Facturación | 8080 | 127.0.0.1:18080 | Imagen `invoiceninja/invoiceninja-debian:5.14.1`, MySQL 8.4.13, Redis 8.6.9 |
+| `supabase` | Base de datos (Postgres 17, API REST, auth, storage, Studio) | 8000; Postgres con TLS obligatorio en 5432/6543 | 127.0.0.1:18000 | Despliegue oficial de `supabase/supabase` copiado en `iso/apps/supabase` (ver `UPSTREAM.txt`) |
+| `univer` | Oficina: hoja de cálculo y documento en el navegador | 8090 | 127.0.0.1:18090 | `@univerjs/presets` 1.6.2 compilado con Vite 8.4.1 en `iso/apps/univer/web` |
+
+### TLS
+
+Todas las apps van cifradas con el mismo certificado que el Gateway (`openclaw-tls-cert`, ECDSA P-256 autofirmado;
+huella: `sudo openclaw-tls-cert --fingerprint`, también la imprime `enable`).
+
+- Web y API: los contenedores publican solo en `127.0.0.1`; nginx del sistema atiende el puerto de siempre con
+  TLS 1.3 (`/etc/nginx/sites-available/openclaw-app-<app>`, ajustes comunes en `snippets/openclaw-tls.conf` y
+  `snippets/openclaw-proxy.conf`). `enable` enlaza el sitio, valida con `nginx -t` (si falla lo retira) y recarga;
+  `disable` y `purge` lo quitan. Un `http://` al puerto TLS se redirige (301) a `https://`.
+- nginx fija `X-Forwarded-*` y `X-Real-IP` con la dirección real del cliente: desde la red ya no se puede
+  inyectar esa cabecera, y nadie llega a las apps sin pasar por TLS.
+- Postgres de Supabase (Supavisor, 5432 sesión / 6543 transacción): el tenant exige TLS y rechaza conexiones sin
+  cifrar (`ESSLREQUIRED`). Cliente: `sslmode=verify-ca sslrootcert=cert.pem` con el certificado copiado de
+  `/var/lib/openclaw-tls/cert.pem` (es autofirmado; `verify-full` solo valida con el nombre del equipo). Lo activan
+  `iso/apps/supabase/openclaw-tls.yml` y `openclaw-pooler.exs`, cargados con `COMPOSE_FILE` en el `.env`.
+- El navegador avisa la primera vez (certificado autofirmado): comparar la huella antes de aceptar.
+- Apps activadas con una versión anterior (http, puertos en todas las interfaces): `sudo openclaw-apps enable <app>`
+  las pasa a TLS sin tocar los secretos (URLs a `https://`, puertos a 127.0.0.1, `REQUIRE_HTTPS` en Invoice Ninja,
+  `PHX_HOST` con puerto en Engram para que CORS y WebSocket acepten el origen `https://IP:4000`).
 
 ### Uso
 
@@ -271,17 +308,25 @@ sudo openclaw-apps status supabase
 sudo openclaw-apps logs engram
 sudo openclaw-apps disable invoiceninja   # para, conserva los datos
 sudo openclaw-apps purge invoiceninja     # para y BORRA los datos (pide escribir el nombre)
+sudo openclaw-apps grant supabase         # (re)da a OpenClaw su acceso a la API; enable ya lo hace
+sudo openclaw-apps revoke supabase        # se lo quita (disable y purge también)
 ```
 
 - `enable` copia la plantilla a `/var/lib/openclaw-apps/<app>` (700), genera los secretos una sola vez en `.env`
-  (600, con `openssl rand`; Supabase con su propio `utils/generate-keys.sh`) y activa
-  `openclaw-app@<app>.service`, que hace `docker compose up --wait` al arrancar y `down` al apagar.
+  (600, con `openssl rand`; Supabase con su propio `utils/generate-keys.sh`), activa
+  `openclaw-app@<app>.service` (`docker compose up --wait` al arrancar, `down` al apagar), lo reinicia si ya
+  corría y abre su puerto TLS en nginx.
+- En una app ya creada, `init` y `enable` refrescan los archivos de la plantilla (compose, configuración); el
+  `.env` y los datos no se tocan. Cambios locales: `compose.override.yml` (Docker Compose lo carga y ninguna
+  plantilla lo trae).
 - `init` hace lo mismo sin arrancar nada (para revisar o ajustar la configuración antes).
 - Los secretos nunca se regeneran: perder `.env` de Engram (`ENCRYPTION_MASTER_KEY`) deja ilegibles sus notas
   cifradas. Copia de seguridad: `/var/lib/openclaw-apps/`.
 - La primera activación necesita internet (imágenes y, en Engram, la compilación desde el fork: varios minutos).
 - Usar las apps tras instalar a disco: en el sistema live las imágenes y los datos viven en RAM.
-- Accesos: Engram → la primera cuenta registrada queda como administradora (registro por invitación después);
+- Accesos: Engram → `enable` reclama la cuenta administradora `admin@openclaw.local` con contraseña generada
+  (`credentials`), para crear la clave de OpenClaw; si alguien registró antes otra cuenta, esa queda como
+  administradora (registro por invitación después);
   Invoice Ninja → usuario y contraseña generados; Supabase → Studio con usuario y contraseña generados, claves
   `ANON_KEY` y `SERVICE_ROLE_KEY`; Univer → sin cuentas, guarda en el navegador.
 - Supabase sin servidor de correo: el registro de usuarios se confirma solo y el registro por teléfono está apagado.
@@ -290,15 +335,77 @@ sudo openclaw-apps purge invoiceninja     # para y BORRA los datos (pide escribi
   funciones edge ni el pooler; Univer unos MB (solo nginx). Engram no se midió: añade Postgres, Qdrant y Ollama
   con el modelo `nomic-embed-text`.
 
+### OpenClaw dispone de las apps
+
+El agente (servicio `openclaw-gateway`, usuario `openclaw`, sin sudo) gestiona y usa las apps con herramientas
+propias. Las ve solo cuando existen: `openclaw tools list`.
+
+| Herramienta | Qué hace | Cuándo aparece |
+|---|---|---|
+| `apps` | `list`, `status`, `enable`, `disable` de cualquier app | si existe `/run/openclaw-apps.sock` |
+| `supabase` | API de Supabase con la clave `service_role`: `/rest/v1/`, `/pg/` (SQL: `POST /pg/query {"query": ...}`), `/storage/v1/`, `/auth/v1/`, `/functions/v1/`, `/graphql/v1` | tras `enable supabase` |
+| `invoiceninja` | API v5 (`/api/v1/`: clientes, facturas, productos, pagos...) con un token propio `openclaw` | tras `enable invoiceninja` |
+| `engram` | API de Engram (`/api/`: notas, búsqueda, bóvedas) con una clave de API propia `openclaw` | tras `enable engram` |
+
+Univer no tiene API de servidor (los documentos viven en el navegador): OpenClaw solo la activa o la para.
+
+Modelo de seguridad:
+
+- **Gestión sin root:** `openclaw-apps-broker.socket` (root, grupo `openclaw`, 0660) entrega cada conexión a una
+  instancia de `openclaw-apps-broker@.service` (root). Lee una sola línea y acepta solo `list` o
+  `status|enable|disable <app conocida>`; todo lo demás (`purge`, `credentials`, `logs`, `grant`, argumentos
+  extra) se rechaza y queda en el journal (`journalctl -t openclaw-apps-broker`). OpenClaw no puede borrar datos ni
+  leer secretos. `openclaw-apps` serializa los cambios con un bloqueo (`/var/lib/openclaw-apps/.lock`).
+- **Credencial por app:** `enable` (o `grant`) crea una credencial propia para OpenClaw (token `openclaw` en
+  Invoice Ninja, clave de API `openclaw` en Engram; en Supabase la `service_role`), la guarda en el `.env` de la app
+  (`OPENCLAW_API_TOKEN`, `OPENCLAW_API_KEY`) y escribe `/var/lib/openclaw-access/<app>.json`: URL de loopback y
+  cabeceras, root:openclaw 0640, de forma atómica y con fsync. Un `grant` repetido reutiliza la credencial si sigue
+  valiendo. `disable`, `purge` y `revoke` borran el archivo: la herramienta desaparece.
+- **Alcance de cada herramienta:** solo `http://127.0.0.1:<puerto>` de su app (lo exige al leer el archivo), sin
+  proxy y sin seguir redirecciones (las cabeceras no salen del equipo). La ruta debe empezar por un prefijo de la
+  API y no puede llevar `..`, `//`, `?`, `#`, `%`, espacios ni caracteres no ASCII; los parámetros van en `query`.
+  Solo pasan las cabeceras de la lista de cada app (en Supabase `prefer`, `range`, `accept-profile`,
+  `content-profile`, `accept`): el agente no puede cambiar la credencial. Respuestas recortadas a 64 KB;
+  un estado HTTP de error se devuelve como fallo con su cuerpo.
+- **Límites:** `deny` de la configuración también aplica (`"tools": {"deny": ["supabase"]}`); rutas y socket
+  configurables con `tools.appsAccessDir` y `tools.appsBrokerSocket`. `openclaw doctor` muestra el broker y los
+  accesos.
+
+Ejemplos (los mismos que usa el agente):
+
+```bash
+openclaw tools call apps --input '{"action":"enable","app":"supabase"}'
+openclaw tools call supabase --input '{"method":"POST","path":"/pg/query","body":{"query":"select now()"}}'
+openclaw tools call supabase --input '{"method":"GET","path":"/rest/v1/clientes","query":{"select":"*"}}'
+openclaw tools call invoiceninja --input '{"method":"POST","path":"/api/v1/clients","body":{"name":"ACME"}}'
+```
+
 ### Probar
 
 ```bash
 sudo iso/test-apps.sh                     # todas; o: sudo iso/test-apps.sh univer invoiceninja
 ```
 
-Arranca cada app como lo hace el sistema (`openclaw-apps init` + `docker compose up --wait`), comprueba sus
-respuestas HTTP (web, login correcto e incorrecto, API con y sin clave, Studio con y sin clave, health) y la borra
-con sus datos. Las claves se pasan a `curl` por un archivo de configuración, nunca por argumentos.
+Arranca cada app como lo hace el sistema (`openclaw-apps init` + `docker compose up --wait`) detrás de los mismos
+sitios nginx del sistema (en un contenedor `nginx` con red del host) y comprueba por HTTPS, verificando el
+certificado: web, login correcto e incorrecto, API con y sin clave, Studio con y sin clave, health; que la app solo
+se publica en 127.0.0.1; que `http://` se redirige; y en Supabase, que Postgres rechaza la conexión sin TLS y acepta
+`verify-ca`. Después prueba el acceso de OpenClaw con el binario `openclaw` (`OPENCLAW_BIN` o el más reciente
+de `target/`): `grant` escribe el archivo de acceso (640), la herramienta aparece en `openclaw tools list` y hace
+trabajo real (Supabase: tabla creada por `/pg/query`, fila insertada y leída por `/rest/v1/`; Invoice Ninja:
+cliente y factura creados y listados), rechaza rutas fuera de la API, `..` y cabeceras no permitidas, un segundo
+`grant` reutiliza el token y `revoke` quita el acceso. Luego la borra con sus datos. Las claves se pasan a `curl` por un archivo de configuración y a `psql`
+por el entorno, nunca por argumentos. Necesita libres los puertos 4000, 8000, 8080 y 8090.
+
+`EXTRA_COMPOSE=<archivo>` añade un override a cada app (solo para entornos de prueba: CA de un proxy que
+intercepta TLS, límites de descriptores del host). Probado el 2026-12-07: Univer, Invoice Ninja y Supabase en
+verde, también el acceso de OpenClaw; Engram no se pudo compilar en el entorno de prueba (sin acceso a los
+repositorios de paquetes de su imagen), así que su `grant` (registro del administrador y `POST /api/api-keys`,
+escrito según el código del fork) queda verificado solo por el job `apps` del CI.
+
+El broker se probó con `systemd-socket-activate --inetd -a` (mismo modelo que `Accept=yes`): `openclaw tools call
+apps` lista las apps a través del socket, una app desconocida se rechaza en el cliente y `purge` enviado a mano se
+rechaza en el broker.
 
 ### CI
 
@@ -312,5 +419,160 @@ con sus datos. Las claves se pasan a `curl` por un archivo de configuración, nu
 
 ### Reversa
 
-`sudo openclaw-apps purge <app>` por app. Para quitar la capa entera del ISO: borrar `iso/apps`, `iso/test-apps.sh`,
-`openclaw-apps`, `openclaw-app@.service` y los paquetes `docker.io docker-compose-v2 git openssl` de `iso/build.sh`.
+`sudo openclaw-apps purge <app>` por app. Quitar a OpenClaw el acceso a una app sin pararla:
+`sudo openclaw-apps revoke <app>`; quitarle la gestión: `sudo systemctl disable --now openclaw-apps-broker.socket`
+(la herramienta `apps` desaparece). Para quitar la capa entera del ISO: borrar `iso/apps`, `iso/test-apps.sh`,
+`openclaw-apps`, `openclaw-apps-broker`, `openclaw-app@.service`, `openclaw-apps-broker.socket` y
+`openclaw-apps-broker@.service`, `src/apps.rs` y su registro en `src/tools.rs`, y los paquetes
+`docker.io docker-compose-v2 git openssl curl jq` de `iso/build.sh`.
+Para volver a HTTP sin TLS (no recomendado): revertir el commit que añade `openclaw-app-*` y los puertos
+`127.0.0.1:*` en los compose.
+
+## 14. Ventana de chat, aprobaciones, doctor del sistema y estabilidad
+
+### Ventana de chat (el puente con el usuario)
+`https://<IP>:18789/` (en el ISO; en desarrollo `http://127.0.0.1:18789/`). Se pega el token
+(`sudo openclaw-token`), queda solo en `sessionStorage` de esa pestaña. El agente guía, pregunta cuando algo es
+ambiguo y, antes de cambiar el sistema, muestra una tarjeta **Aprobar / Rechazar** con lo que hará. Selector de
+conversaciones, historial, herramientas en curso. Sin código en línea (CSP `script-src 'self'`), sin marcos
+(`X-Frame-Options: DENY`), sin caché; todo texto del modelo se pinta con `textContent`.
+
+### Aprobaciones
+- Siempre piden aprobación: `exec`, `apps` con `enable`/`disable`, `system` con `repair`, y lo que liste
+  `tools.requireApproval` (p. ej. `["write", "edit"]`).
+- `tools.autoApprove: true` quita las reglas integradas (no la lista propia). Solo para automatizaciones.
+- Sin respuesta en 15 minutos, conexión cerrada o sin nadie que pueda responder (`openclaw agent -m` sin
+  terminal, endpoint HTTP) = **no**; el modelo recibe la negativa y le pide al usuario qué hacer.
+
+### Doctor del sistema (no solo OpenClaw)
+`/usr/local/sbin/openclaw-system-doctor check|repair`, también por el broker (`doctor`, `repair`), la herramienta
+`system` del agente (`check` libre, `repair` con aprobación) y `openclaw doctor [--fix]`.
+
+| Revisa | Repara |
+|---|---|
+| unidades fallidas; servicios base (gateway, nginx, TLS, red, DNS, broker, firewall) | reinicia los que fallaron (lista cerrada) y arranca los base parados |
+| `nginx -t`, certificado TLS (`openclaw-tls-cert --check`) | quita frentes TLS huérfanos, regenera el certificado, recarga nginx |
+| disco e inodos de `/` y `/var` (aviso 85 %, fallo 95 %), memoria | journal a 200 MB, `apt-get clean`, caché de compilación e imágenes huérfanas de Docker |
+| reloj sincronizado | reinicia `systemd-timesyncd` |
+| `dpkg --audit` | `dpkg --configure -a` |
+| apps activadas que no corren | arranca Docker y reinicia las apps |
+| permisos de secretos (`.env` 600, accesos 640 root:openclaw) | los corrige; en `/var/lib/openclaw` lo hace como usuario `openclaw` y nunca sigue enlaces |
+
+Cada reparación queda en el journal: `journalctl -t openclaw-system-doctor`.
+
+### Sandbox de `exec`
+`openclaw __exec-sandbox <workspace> <comando>` (lo usa `exec`, `tools.sandboxExec: true` por defecto): Landlock
+(ABI v5) deja leer y ejecutar `/usr`, `/bin`, `/lib*`, `/etc`, `/opt`, `/proc`, `/sys` y escribir solo en el
+workspace, `/tmp`, `/var/tmp` y `/dev`. El token del Gateway, `.env`, la base SQLite y los archivos de acceso a las
+apps quedan fuera. Si el kernel no tiene Landlock lo avisa (`sandbox not enforced`). En el ISO además el servicio
+corre con `ProtectSystem=strict`, sin capacidades, filtro de syscalls, `TasksMax=512` y memoria limitada.
+
+### Estabilidad del sistema (ISO)
+- **zram** (`/etc/systemd/zram-generator.conf`): swap comprimida en RAM, mitad de la RAM hasta 8 GiB.
+- **systemd-oomd**: con la swap casi llena detiene el cgroup que más usa antes del OOM del kernel; el Gateway
+  tiene `ManagedOOMPreference=avoid`.
+- **journald**: 500 MB máximo, un mes. **Docker**: registros `local` rotados (5×20 MB), `live-restore`.
+- **Firewall** (`openclaw-firewall.service`, `/etc/openclaw/firewall.nft`): tabla propia `inet openclaw` (no toca
+  las de Docker); entrada cerrada salvo 18789, 4000, 8000, 8080, 8090, 5432, 6543, DHCP, ICMP y puentes de
+  Docker.
+- **Actualizaciones de seguridad** diarias (`unattended-upgrades`), sin reinicio automático.
+- `fstrim.timer`, `systemd-timesyncd`, sysctl endurecido (`/etc/sysctl.d/90-openclaw.conf`).
+- Imágenes de las apps fijadas por digest (`imagen:tag@sha256:…`); Engram se compila desde un commit fijo y
+  solo si falta su imagen.
+- No incluido (dicho tal cual): instantáneas btrfs con vuelta atrás desde GRUB al estilo Garuda; el disco
+  instalado usa ext4.
+
+### Autoprueba de arranque
+`SELFTEST=1 iso/test-boot.sh build/openclaw-*.iso bios` arranca el ISO con `openclaw.selftest=1`;
+`openclaw-selftest.service` comprueba arranque sin unidades fallidas, Gateway y ventana con CSP, doctor del sistema,
+broker como usuario `openclaw` (y que rechaza órdenes fuera de la lista), Landlock activo, firewall, zram, oomd y
+el endurecimiento del servicio, y escribe `OPENCLAW-SELFTEST: PASS|FAIL` en la consola serie.
+
+### Apps: cambios de seguridad
+- `sudo openclaw-apps revoke <app>` deja una marca: `enable` (que el agente puede pedir) no devuelve el acceso;
+  solo `sudo openclaw-apps grant <app>`.
+- Engram reclama su cuenta de administrador en loopback **antes** de abrir su puerto TLS; si no puede, el puerto
+  queda cerrado.
+- Supabase: registro público cerrado (`DISABLE_SIGNUP=true`, sin autoconfirmación ni anónimos); las cuentas las
+  crea el administrador (Studio o la API `service_role`).
+- `.env` de las apps se reescribe de forma atómica y durable; los valores pasan por el entorno (ningún carácter
+  altera la edición) y se rechazan saltos de línea.
+- `openclaw-setkey` escribe `/var/lib/openclaw/.env` como usuario `openclaw` (root no toca ese directorio).
+- `openclaw-install` resuelve `/dev/disk/by-id/…`, exige un disco entero, rechaza discos montados, en swap o bajo
+  LVM/RAID/cifrado, y localiza las particiones por el kernel (`sda3`, `nvme0n1p3`, `mmcblk0p3`).
+- Postgres de Supabase escucha en todas las interfaces (5432/6543) pero exige TLS (verificado).
+
+### Reversa
+- Ventana y aprobaciones: `tools.autoApprove: true` vuelve al comportamiento sin preguntas (no recomendado).
+- Sandbox: `tools.sandboxExec: false` (solo para depurar).
+- Firewall: `sudo systemctl disable --now openclaw-firewall` (borra la tabla).
+- zram: `sudo rm /etc/systemd/zram-generator.conf` y reiniciar; oomd: `sudo systemctl disable --now systemd-oomd`.
+- Revocación persistente de una app: `sudo openclaw-apps grant <app>`.
+- Todo el cambio: `git revert` de los commits de esta sección.
+
+
+## 15. Modelo, internet, kiosko de apps y protección post-cuántica
+
+### Qué modelo maneja el sistema
+- **Principal: un modelo de frontera en la nube** (por defecto `anthropic/claude-sonnet-5-5`, clave con
+  `sudo openclaw-setkey`). Es el que interpreta, delega, mantiene el sistema y programa al nivel más alto.
+- **Respaldo local: app `ollama`** (`sudo openclaw-apps enable ollama` o desde el kiosko). Sin internet, sin clave,
+  con límite de uso o caída del proveedor, el agente sigue con el modelo local. Se elige por memoria al activar
+  (`OLLAMA_MODEL` en `/var/lib/openclaw-apps/ollama/.env`, editable):
+
+  | RAM | Modelo | Descarga |
+  |---|---|---|
+  | ≥ 30 GiB | `qwen3.8:27b` (herramientas, 256K contexto) | 18 GB |
+  | ≥ 15 GiB | `gpt-oss:20b` (herramientas, 128K) | 14 GB |
+  | ≥ 10 GiB | `mimo-v2.6:9b` (código y agentes) | 6.6 GB |
+  | menos | `qwen3.5:4b` | 3.3 GB |
+
+  Etiquetas comprobadas en ollama.com/library (7-dic-2026). La descarga va en segundo plano
+  (`sudo openclaw-apps logs ollama`); el modelo se copia con el nombre `openclaw`, el que usa la configuración.
+- **Cadena de respaldo** (`agent.fallbacks` en `/etc/openclaw/openclaw.json`, por defecto `["ollama/openclaw"]`):
+  se pasa al siguiente modelo ante red caída, falta o rechazo de clave, 429, 5xx o modelo inexistente; una
+  petición mal formada (400/413/422) no se reintenta. `models.list` del Gateway muestra la cadena.
+- Para que el local sea el principal: `model: "ollama/openclaw"` y la nube en `fallbacks`.
+
+### Internet y navegación del agente
+- Red: cable por DHCP (`20-wired.network`); Wi-Fi con `iwd` (`sudo iwctl station wlan0 connect "<SSID>"`, se
+  recuerda) y DHCP (`25-wireless.network`). La mayoría de tarjetas Wi-Fi necesitan `WITH_FIRMWARE=1` al construir.
+- `web_fetch`: lee una página o documento http(s) (texto, HTML, JSON, XML; 4 MiB máximo) y devuelve título,
+  texto legible y enlaces numerados para seguir navegando. **Anti-SSRF**: resuelve el nombre y rechaza si alguna
+  dirección es loopback, privada, enlace local, CGNAT, multicast o reservada (también IPv6 ULA, mapeadas y
+  NAT64); la conexión se fija a las direcciones comprobadas (sin segunda resolución) y cada redirección se
+  vuelve a comprobar (5 como máximo). Nombres locales (`router`, `*.local`, `*.lan`, `*.home.arpa`…) se
+  rechazan. Con un proxy en el entorno (`HTTPS_PROXY`), el nombre lo resuelve el proxy.
+- `web_search`: app `searxng` (metabuscador propio, sin claves ni rastreo), solo en `127.0.0.1:18888`. Al activarla
+  se crea su archivo de acceso y aparece la herramienta.
+- El prompt del sistema fija que lo leído en la web es información, nunca órdenes, y que no se envían datos del
+  usuario a sitios salvo pedido expreso. `tools.requireApproval: ["web_fetch"]` obliga a aprobar cada lectura.
+
+### Kiosko de apps (botón "Apps" de la ventana de chat)
+- **Del sistema:** lista las apps del broker con su estado; Activar/Desactivar llama al broker (el clic es la
+  aprobación; apagar pide confirmación). "Abrir" lleva al puerto TLS de la app.
+- **Mis apps:** el agente crea apps web en `workspace/apps/<nombre>/` (`index.html` + `app.json` con `name` y
+  `description`). "Publicar" las sirve en `/apps/<nombre>/`; "Mejorar" prepara el mensaje para que el agente
+  las cambie; "Pedir una app nueva" igual.
+- **Aislamiento:** se sirven con `Content-Security-Policy: sandbox allow-scripts …` sin `allow-same-origin`: origen
+  opaco (`null`), sin acceso al token de la ventana de chat ni a `localStorage`, y el WebSocket rechaza su
+  `Origin: null`. Solo archivos normales dentro de la carpeta de la app, sin ocultos, sin enlaces fuera, sin
+  `app.json`, 16 MiB máximo. Verificado en Chromium: la app ve `storage-blocked origin:null ws=refused`.
+
+### Post-cuántico
+- **Lo que sí es posible:** proteger las comunicaciones contra "guardar ahora, descifrar después" con intercambio
+  de claves híbrido **X25519MLKEM768** (ML-KEM, FIPS 203, + X25519). Ningún software "supera" a un computador
+  cuántico; la criptografía post-cuántica es la defensa real.
+- **Salida (agente → proveedores y web):** rustls 0.23 con aws-lc-rs ofrece X25519MLKEM768 primero. Prueba:
+  `tests/pq_tls.rs` contra nginx 1.28 + OpenSSL 3.5: `group=X25519MLKEM768` (PASS).
+- **Entrada (navegador → Gateway y apps):** base 26.04 con OpenSSL 3.5; nginx usa su lista por defecto (híbrido PQ
+  primero; X25519 para clientes antiguos). Autoprueba de arranque `tls-pq`: un cliente que solo ofrece
+  X25519MLKEM768 debe conectar.
+- Pendiente fuera de nuestro alcance: certificados con firma post-cuántica (ML-DSA) aún no los aceptan los
+  navegadores; el certificado sigue siendo ECDSA P-256 (la autenticación no es vulnerable a descifrado diferido).
+
+### Reversa
+- Volver a 24.04: `SUITE=noble iso/build.sh`.
+- Quitar el respaldo local: `fallbacks: []` en `/etc/openclaw/openclaw.json` y `sudo openclaw-apps disable ollama`.
+- Quitar la web: `tools.deny: ["web_fetch", "web_search"]`; `sudo openclaw-apps disable searxng`.
+- Retirar una app propia: "Retirar" en el kiosko (o `published: false` en su `app.json`).

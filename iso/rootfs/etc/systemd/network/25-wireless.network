@@ -1,0 +1,12 @@
+# Wi-Fi: iwd joins the network (sudo iwctl station wlan0 connect "<SSID>", remembered afterwards),
+# systemd-networkd takes the address by DHCP like the wired ports.
+[Match]
+Type=wlan
+
+[Network]
+DHCP=yes
+IgnoreCarrierLoss=3s
+
+[DHCPv4]
+UseDomains=yes
+RouteMetric=600

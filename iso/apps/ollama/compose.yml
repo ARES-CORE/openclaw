@@ -1,0 +1,35 @@
+# Local model (Ollama) — the agent's offline fallback. Only 127.0.0.1:11434 is published: no LAN front.
+# The server starts at once; the model in OLLAMA_MODEL (.env, chosen by RAM on first enable) downloads in
+# the background and is copied to the name `openclaw`, the one the Gateway config uses (`ollama/openclaw`).
+name: ollama
+services:
+  ollama:
+    image: ollama/ollama:0.40.19@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
+    env_file: .env
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_KEEP_ALIVE: 30m
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        ollama serve & server=$$!
+        until ollama list >/dev/null 2>&1; do sleep 1; done
+        if ollama pull "$$OLLAMA_MODEL" && ollama cp "$$OLLAMA_MODEL" openclaw; then
+          echo "modelo listo: $$OLLAMA_MODEL (openclaw)"
+        else
+          echo "no se pudo descargar $$OLLAMA_MODEL; reintenta: sudo openclaw-apps enable ollama" >&2
+        fi
+        wait $$server
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  models:

@@ -130,3 +130,95 @@
 - **Regla:** todo secreto se escribe en temporal, `fsync`, se renombra y se sincroniza el directorio; al
   arrancar se valida el contenido (el certificado corresponde a la clave), no la existencia. El token del
   Gateway hace `sync_all` antes de publicarse. La prueba arranca el disco dos veces.
+
+## 23. Apps en HTTP plano y un origen sin puerto
+- **Error:** las apps opcionales publicaban HTTP plano en todas las interfaces: contraseñas, claves de API y
+  datos viajaban sin cifrar por la red, y Postgres de Supabase también. Invoice Ninja confiaba en cualquier
+  `X-Forwarded-*` (`TRUSTED_PROXIES=*`) con el puerto expuesto, así que cualquiera en la red podía falsearlas.
+  Engram armaba sus orígenes permitidos (CORS y WebSocket) con `PHX_HOST` sin puerto, y el navegador envía
+  `https://IP:4000`: el origen nunca coincidía.
+- **Causa raíz:** cada app se publicó como venía en su compose, sin un frente común. "Funciona en la LAN" se tomó
+  como suficiente, y el formato de `PHX_HOST` no se comprobó leyendo el código del fork.
+- **Regla:** todo servicio del sistema publica solo en 127.0.0.1 y sale a la red por nginx con TLS (mismos
+  snippets que el Gateway). Las cabeceras de proxy las fija nginx. Los protocolos que no son HTTP llevan TLS
+  propio y obligatorio (Supavisor `enforce_ssl`). La prueba verifica el certificado, la publicación solo en
+  loopback, la redirección de `http://` y el rechazo sin TLS. Si una app lee una variable de entorno, se mira en
+  su código cómo la usa.
+
+## 24. Apps "del sistema" que el agente no podía usar
+- **Error:** las apps se instalaban en el sistema, pero OpenClaw no tenía forma de activarlas ni de usar sus APIs:
+  el servicio corre como `openclaw` con `NoNewPrivileges` (sudo nunca funcionaría) y las credenciales estaban en
+  `.env` de root.
+- **Causa raíz:** se diseñó la capa de apps para un administrador humano y no se definió el consumidor real.
+- **Regla:** cada capacidad del sistema se expone al agente con privilegio mínimo y verificable: un broker root por
+  socket con un conjunto cerrado de órdenes (nada destructivo, nada que muestre secretos), una credencial propia por
+  app en un archivo root:grupo 0640, y herramientas que solo llegan a loopback, a prefijos de la API y con cabeceras
+  permitidas. Se prueba con el binario real contra la app real (fila escrita y leída, factura creada), no solo con
+  tests unitarios. Al comprobar una respuesta JSON no se asume su formato (Invoice Ninja la devuelve indentada).
+
+## 25. Root escribiendo en un directorio de otro usuario
+- **Error:** `openclaw-setkey` (root) creaba un temporal, hacía `chown` y leía `.env` dentro de
+  `/var/lib/openclaw`, que es del usuario `openclaw`; la reparación del doctor hacía `chown`/`chmod` del mismo
+  `.env`. Un enlace simbólico o un cambio del temporal en ese directorio redirigía la escritura o el `chown` de
+  root a un archivo del sistema (`/etc/shadow`).
+- **Causa raíz:** se razonó sobre el archivo y no sobre quién controla el directorio que lo contiene.
+- **Regla:** root no crea, lee ni cambia permisos en directorios de otro usuario: la operación corre como ese
+  usuario (`runuser -u`), y se rechazan enlaces y archivos que no sean normales. Se prueba con el ataque real
+  (enlace a `/etc/shadow`).
+
+## 26. `die` dentro de una función con `||`
+- **Error:** `grant "$app" || echo aviso` nunca mostraba el aviso: `die` hace `exit` y cerraba todo
+  `openclaw-apps enable` aunque la app ya corriera.
+- **Causa raíz:** `exit` en una función termina el script; `||` no lo captura.
+- **Regla:** una función que puede llamar `die` y cuyo fallo es tolerable se ejecuta en subshell:
+  `(grant "$app") || …`.
+
+## 27. Revocar y que el agente se lo devuelva solo
+- **Error:** `openclaw-apps revoke` quitaba el acceso, pero `enable` (que el agente puede pedir por el broker)
+  lo volvía a conceder.
+- **Causa raíz:** la revocación no dejaba estado; `enable` no distinguía "nunca concedido" de "quitado por el
+  administrador".
+- **Regla:** una decisión del administrador persiste como estado de root (marca) que las órdenes del agente
+  respetan; solo el administrador la deshace.
+
+## 28. Una app reclamable antes de tener dueño
+- **Error:** Engram abría su puerto TLS y después se reclamaba la cuenta de administrador: en ese intervalo
+  cualquiera en la red podía registrarse primero. Supabase dejaba el registro público abierto y autoconfirmado.
+- **Causa raíz:** el orden "arrancar, publicar, configurar" copiado de la instalación manual.
+- **Regla:** primero se asegura la app en loopback (dueño, registro cerrado) y solo después se publica.
+
+## 29. Ejecutar órdenes del modelo con el entorno y los permisos del servicio
+- **Error:** `exec` heredaba el entorno del Gateway (claves de API) y podía leer el token, `.env` y la base de
+  datos; un proceso en segundo plano sobrevivía al tiempo límite y la salida no tenía tope.
+- **Causa raíz:** se confinó a nivel de herramientas de archivos y no a nivel de proceso.
+- **Regla:** todo comando del modelo corre con entorno vacío salvo una lista, Landlock limitado al workspace,
+  grupo de procesos propio (se mata el grupo) y salida acotada; y cambiar el sistema exige aprobación del usuario
+  en la ventana de chat. Se prueba con el binario real que el token queda fuera de alcance.
+
+## 30. Un buscador que arranca "sano" pero no escucha
+- **Error:** SearXNG quedaba "Healthy" y no respondía: el servidor intentaba escuchar en `::` y el host no tenía
+  IPv6 en Docker.
+- **Causa raíz:** la imagen no trae healthcheck y su escucha por defecto asume IPv6.
+- **Regla:** fijar la dirección de escucha (`GRANIAN_HOST=0.0.0.0`) y verificar la app con una petición real a su
+  API, no con el estado del contenedor.
+
+## 31. Anti-SSRF que se rompe detrás de un proxy
+- **Error:** `web_fetch` resolvía DNS antes de conectar y fallaba en redes que solo salen por proxy.
+- **Causa raíz:** se asumió DNS directo siempre.
+- **Regla:** con conexión directa, resolver, comprobar y fijar las direcciones; con proxy del entorno, rechazar IP
+  literales no públicas y nombres locales y dejar la resolución al proxy.
+
+## 32. Contenido generado servido en el mismo origen que el token
+- **Error potencial:** servir las apps que crea el agente en el mismo origen que la ventana de chat permitiría a
+  su JavaScript leer el token de `sessionStorage`.
+- **Causa raíz:** mismo puerto y host = mismo origen.
+- **Regla:** todo contenido generado se sirve con `CSP: sandbox` sin `allow-same-origin` (origen opaco) y el
+  Gateway rechaza `Origin: null`; se prueba en un navegador real.
+
+## 33. Cambiar de versión de la distribución con nombres de paquete fijos
+- **Error:** el build sobre 26.04 falló: `linux-modules-extra-*` ya no existe.
+- **Causa raíz:** Ubuntu 26.04 movió los controladores extra a `linux-modules-*`; el script daba por hecho el
+  nombre de 24.04. Además, el `debootstrap` del host no tenía guion para la versión nueva.
+- **Regla:** al subir de versión, comprobar cada paquete contra el índice de la versión destino antes de
+  construir, y resolver por existencia (`apt-cache show`) los nombres que cambian; usar el guion `gutsy` de
+  debootstrap cuando falte el de la versión.

@@ -1,0 +1,37 @@
+#!/bin/bash
+# Lets OpenClaw (group openclaw) manage the optional apps and repair the system without root: systemd hands each connection
+# to /run/openclaw-apps.sock to one instance of this script (openclaw-apps-broker@.service, root).
+# It reads a single request line and accepts only:
+#   list
+#   status|enable|disable <engram|invoiceninja|ollama|searxng|supabase|univer>
+#   doctor | repair                  (openclaw-system-doctor check | repair)
+# Never purge, credentials, logs, grant or anything else. The reply is the command's output followed
+# by a last line "openclaw-apps-exit: <code>".
+set -uo pipefail
+umask 077
+
+APPS_CMD=${OPENCLAW_APPS_CMD:-/usr/local/sbin/openclaw-apps}
+DOCTOR_CMD=${OPENCLAW_DOCTOR_CMD:-/usr/local/sbin/openclaw-system-doctor}
+
+reply_exit() { printf 'openclaw-apps-exit: %s\n' "$1"; exit 0; }
+refuse() { printf 'rechazado: %s\n' "$1"; logger -t openclaw-apps-broker "rechazado: $1" 2>/dev/null || true; reply_exit 2; }
+
+IFS= read -r -t 10 -n 64 line || [ -n "${line:-}" ] || refuse "sin petición"
+line=${line%$'\r'}
+
+cmd=$APPS_CMD
+if [[ $line == list ]]; then
+  args=(list)
+elif [[ $line == doctor ]]; then
+  cmd=$DOCTOR_CMD args=(check)
+elif [[ $line == repair ]]; then
+  cmd=$DOCTOR_CMD args=(repair)
+elif [[ $line =~ ^(status|enable|disable)\ (engram|invoiceninja|ollama|searxng|supabase|univer)$ ]]; then
+  args=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
+else
+  refuse "petición no permitida"
+fi
+
+logger -t openclaw-apps-broker "${cmd##*/} ${args[*]}" 2>/dev/null || true
+"$cmd" "${args[@]}" </dev/null 2>&1
+reply_exit $?

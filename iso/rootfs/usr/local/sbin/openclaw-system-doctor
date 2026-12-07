@@ -1,0 +1,265 @@
+#!/bin/bash
+# Health of the whole OpenClaw system, and safe repairs of what is found broken.
+#
+#   openclaw-system-doctor [check]   report; exit 1 if anything failed (warnings do not)
+#   sudo openclaw-system-doctor repair   fix what has a safe fix, then report again
+#
+# Each line: "<ok|warn|fail|fixed|info> <check>: <detail>". Repairs are a fixed list: restart failed or stopped
+# system services, replace a damaged TLS certificate, drop app TLS fronts of apps that are not enabled, free
+# disk (journal, apt cache, Docker build cache and dangling images), finish interrupted package installs,
+# restore permissions of secret files, resync the clock. Nothing that deletes user or app data.
+# Every repair is logged to the journal (journalctl -t openclaw-system-doctor).
+set -uo pipefail
+export LC_ALL=C
+
+OPENCLAW_STATE=${OPENCLAW_STATE_DIR:-/var/lib/openclaw}
+APPS_STATE=${OPENCLAW_APPS_STATE:-/var/lib/openclaw-apps}
+ACCESS=${OPENCLAW_ACCESS_DIR:-/var/lib/openclaw-access}
+NGINX=/etc/nginx
+APPS=(engram invoiceninja ollama searxng supabase univer)
+CORE=(openclaw-gateway.service nginx.service openclaw-tls.service systemd-networkd.service
+      systemd-resolved.service openclaw-apps-broker.socket openclaw-firewall.service)
+# Units the repair may restart when they failed; any other failed unit is only reported.
+RESTARTABLE='^(openclaw-[a-z@.-]+|nginx|docker|containerd|systemd-(networkd|resolved|timesyncd|oomd)|systemd-zram-setup@zram0)\.(service|socket)$'
+
+failures=0
+say() {
+  printf '%s %s: %s\n' "$1" "$2" "$3"
+  [ "$1" != fail ] || failures=$((failures + 1))
+}
+log() { logger -t openclaw-system-doctor "$*" 2>/dev/null || true; }
+have() { command -v "$1" >/dev/null 2>&1; }
+active() { systemctl is-active --quiet "$1"; }
+enabled_apps() {
+  local a
+  for a in "${APPS[@]}"; do
+    [ "$(systemctl is-enabled "openclaw-app@$a.service" 2>/dev/null)" = enabled ] && echo "$a"
+  done
+}
+# usage <mount point> <df option>: percentage used (blocks with -P, inodes with -Pi).
+usage() { df "$2" "$1" 2>/dev/null | awk 'NR==2 {gsub("%","",$5); print $5}'; }
+
+check_units() {
+  local failed
+  failed=$(systemctl list-units --state=failed --plain --no-legend 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+  if [ -n "${failed// /}" ]; then say fail "servicios fallidos" "$failed"; else say ok "servicios fallidos" ninguno; fi
+  local unit
+  for unit in "${CORE[@]}"; do
+    systemctl cat "$unit" >/dev/null 2>&1 || continue
+    if active "$unit"; then say ok "$unit" activo; else say fail "$unit" "$(systemctl is-active "$unit" 2>/dev/null)"; fi
+  done
+}
+
+check_nginx() {
+  local out
+  if ! have nginx; then return; fi
+  if out=$(nginx -t -q 2>&1); then say ok "nginx -t" "configuración válida"; else say fail "nginx -t" "${out//$'\n'/ }"; fi
+}
+
+check_tls() {
+  have openclaw-tls-cert || return
+  if openclaw-tls-cert --check; then
+    say ok "certificado TLS" "$(openclaw-tls-cert --fingerprint)"
+  else
+    say fail "certificado TLS" "ausente o dañado"
+  fi
+}
+
+check_disk() {
+  local mount pct ipct
+  for mount in / /var; do
+    pct=$(usage "$mount" -P) ipct=$(usage "$mount" -Pi)
+    [ -n "$pct" ] || continue
+    if [ "$pct" -ge 95 ] || [ "${ipct:-0}" -ge 95 ]; then say fail "disco $mount" "${pct}% usado, inodos ${ipct:-?}%"
+    elif [ "$pct" -ge 85 ] || [ "${ipct:-0}" -ge 85 ]; then say warn "disco $mount" "${pct}% usado, inodos ${ipct:-?}%"
+    else say ok "disco $mount" "${pct}% usado, inodos ${ipct:-?}%"; fi
+  done
+}
+
+check_memory() {
+  local total avail swap
+  total=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+  avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  swap=$(awk '/^SwapTotal:/ {print int($2/1024)}' /proc/meminfo)
+  if [ "$((avail * 100 / total))" -lt 5 ]; then
+    say warn memoria "$((avail / 1024)) MB libres de $((total / 1024)) MB; swap ${swap} MB"
+  else
+    say ok memoria "$((avail / 1024)) MB libres de $((total / 1024)) MB; swap ${swap} MB"
+  fi
+}
+
+check_time() {
+  have timedatectl || return
+  if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; then
+    say ok reloj sincronizado
+  else
+    say warn reloj "sin sincronizar (¿sin red?)"
+  fi
+}
+
+check_packages() {
+  have dpkg || return
+  local out
+  out=$(dpkg --audit 2>/dev/null)
+  if [ -n "$out" ]; then say fail paquetes "instalación interrumpida"; else say ok paquetes consistentes; fi
+}
+
+check_apps() {
+  local app any=0
+  for app in $(enabled_apps); do
+    any=1
+    if active "openclaw-app@$app.service"; then say ok "app $app" activa
+    else say fail "app $app" "activada pero $(systemctl is-active "openclaw-app@$app.service" 2>/dev/null)"; fi
+  done
+  if [ "$any" = 1 ]; then
+    if active docker.service; then say ok docker activo; else say fail docker "parado con apps activadas"; fi
+  fi
+  local link
+  for link in "$NGINX"/sites-enabled/openclaw-app-*; do
+    [ -e "$link" ] || [ -L "$link" ] || continue
+    app=${link##*/openclaw-app-}
+    [ "$(systemctl is-enabled "openclaw-app@$app.service" 2>/dev/null)" = enabled ] ||
+      say fail "frente TLS $app" "abierto sin la app activada"
+  done
+}
+
+# mode_is <path> <mode> <owner:group>
+mode_is() { [ "$(stat -c '%a %U:%G' "$1" 2>/dev/null)" = "$2 $3" ]; }
+check_permissions() {
+  local bad=() f
+  [ ! -L "$OPENCLAW_STATE/.env" ] || bad+=("$OPENCLAW_STATE/.env (enlace)")
+  [ ! -e "$OPENCLAW_STATE/.env" ] || [ -L "$OPENCLAW_STATE/.env" ] || mode_is "$OPENCLAW_STATE/.env" 600 openclaw:openclaw || bad+=("$OPENCLAW_STATE/.env")
+  for f in "$APPS_STATE"/*/.env; do
+    [ -e "$f" ] || continue
+    mode_is "$f" 600 root:root || bad+=("$f")
+  done
+  for f in "$ACCESS"/*.json; do
+    [ -e "$f" ] || continue
+    mode_is "$f" 640 root:openclaw || bad+=("$f")
+  done
+  if [ ${#bad[@]} -gt 0 ]; then say fail permisos "${bad[*]}"; else say ok permisos "secretos solo para su dueño"; fi
+}
+
+check_live() {
+  if [ "$(findmnt -no FSTYPE / 2>/dev/null)" = overlay ]; then
+    say info sistema "live: los cambios viven en RAM; instala a disco con: sudo openclaw-install"
+  fi
+}
+
+check_all() {
+  failures=0
+  check_live
+  check_units
+  check_nginx
+  check_tls
+  check_disk
+  check_memory
+  check_time
+  check_packages
+  check_apps
+  check_permissions
+}
+
+fixed() { say fixed "$1" "$2"; log "$1: $2"; }
+
+repair() {
+  local unit app link pct
+  # Interrupted package work first: later repairs may need a consistent dpkg.
+  if have dpkg && [ -n "$(dpkg --audit 2>/dev/null)" ]; then
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 && fixed paquetes "dpkg --configure -a"
+  fi
+  # Disk space.
+  for mount in / /var; do
+    pct=$(usage "$mount" -P)
+    if [ -z "$pct" ] || [ "$pct" -lt 85 ]; then continue; fi
+    journalctl --vacuum-size=200M >/dev/null 2>&1 && fixed "disco $mount" "journal reducido a 200 MB"
+    have apt-get && apt-get clean && fixed "disco $mount" "caché de apt vaciada"
+    if active docker.service; then
+      docker builder prune -f >/dev/null 2>&1 && fixed "disco $mount" "caché de compilación de Docker borrada"
+      docker image prune -f >/dev/null 2>&1 && fixed "disco $mount" "imágenes Docker huérfanas borradas"
+    fi
+    break
+  done
+  # Secret files back to their owner only.
+  # The openclaw user owns its state directory, so root never chowns or chmods there: a link
+  # planted in place of .env would redirect the change to a system file. The fix runs as openclaw.
+  local env_file=$OPENCLAW_STATE/.env
+  if [ -L "$env_file" ]; then
+    say fail permisos "$env_file es un enlace simbólico; revísalo a mano"
+  elif [ -e "$env_file" ] && ! mode_is "$env_file" 600 openclaw:openclaw; then
+    if [ "$(stat -c %U "$env_file")" = openclaw ] && runuser -u openclaw -- chmod 600 "$env_file"; then
+      fixed permisos "$env_file"
+    else
+      say fail permisos "$env_file no pertenece a openclaw; revísalo a mano"
+    fi
+  fi
+  local f
+  for f in "$APPS_STATE"/*/.env; do
+    if [ ! -e "$f" ] || mode_is "$f" 600 root:root; then continue; fi
+    chown root:root "$f" && chmod 600 "$f" && fixed permisos "$f"
+  done
+  for f in "$ACCESS"/*.json; do
+    if [ ! -e "$f" ] || mode_is "$f" 640 root:openclaw; then continue; fi
+    chown root:openclaw "$f" && chmod 640 "$f" && fixed permisos "$f"
+  done
+  # A TLS front without its app makes nginx -t fail for everything; the app is not running anyway.
+  for link in "$NGINX"/sites-enabled/openclaw-app-*; do
+    [ -e "$link" ] || [ -L "$link" ] || continue
+    app=${link##*/openclaw-app-}
+    [ "$(systemctl is-enabled "openclaw-app@$app.service" 2>/dev/null)" = enabled ] && continue
+    rm -f "$link" && fixed "frente TLS $app" "cerrado (la app no está activada)"
+  done
+  # TLS certificate: the service replaces a damaged pair.
+  if have openclaw-tls-cert && ! openclaw-tls-cert --check; then
+    systemctl restart openclaw-tls.service && fixed "certificado TLS" "regenerado (nueva huella: $(openclaw-tls-cert --fingerprint))"
+  fi
+  # Failed units we own or depend on: clear and restart. Others are left for a person.
+  for unit in $(systemctl list-units --state=failed --plain --no-legend 2>/dev/null | awk '{print $1}'); do
+    [[ $unit =~ $RESTARTABLE ]] || continue
+    systemctl reset-failed "$unit"
+    if systemctl restart "$unit" 2>/dev/null; then fixed "$unit" reiniciado; else say fail "$unit" "no arranca: journalctl -u $unit"; fi
+  done
+  # Core services that are simply stopped.
+  for unit in "${CORE[@]}"; do
+    systemctl cat "$unit" >/dev/null 2>&1 || continue
+    active "$unit" && continue
+    systemctl start "$unit" 2>/dev/null && fixed "$unit" arrancado
+  done
+  if ! nginx -t -q >/dev/null 2>&1; then :; elif active nginx.service; then systemctl reload nginx.service; fi
+  # Enabled apps that are not running (Docker first).
+  local apps
+  apps=$(enabled_apps)
+  if [ -n "$apps" ] && ! active docker.service; then
+    systemctl start docker.service && fixed docker arrancado
+  fi
+  for app in $apps; do
+    active "openclaw-app@$app.service" && continue
+    systemctl reset-failed "openclaw-app@$app.service" 2>/dev/null
+    if systemctl restart "openclaw-app@$app.service"; then fixed "app $app" reiniciada
+    else say fail "app $app" "no arranca: sudo openclaw-apps logs $app"; fi
+  done
+  if have timedatectl && [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ] &&
+     systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
+    systemctl restart systemd-timesyncd.service && fixed reloj "systemd-timesyncd reiniciado"
+  fi
+}
+
+case ${1:-check} in
+  check)
+    check_all
+    ;;
+  repair)
+    [ "$(id -u)" = 0 ] || { echo "error: ejecuta como root: sudo openclaw-system-doctor repair" >&2; exit 2; }
+    exec 9>/run/openclaw-system-doctor.lock
+    flock -w 600 9 || { echo "error: otra reparación sigue en curso" >&2; exit 2; }
+    log "reparación iniciada"
+    repair
+    echo "--- estado después de reparar"
+    check_all
+    ;;
+  *)
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac
+[ "$failures" = 0 ]
