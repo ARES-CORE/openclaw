@@ -318,7 +318,10 @@ async fn read_capped(mut response: reqwest::Response) -> Result<(Vec<u8>, bool)>
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.context("the page was cut off")? {
         let room = MAX_BODY - body.len();
-        if chunk.len() >= room {
+        // [ARES_FIX] 2026-12-07T00:00:00Z | MENOR | `>=` marcaba como truncado un cuerpo de
+        // exactamente MAX_BODY sin descartar ningun byte; `>` solo corta cuando sobra algo.
+        // Ref: correccion de off-by-one en condicion de frontera (CWE-193)
+        if chunk.len() > room {
             body.extend_from_slice(&chunk[..room]);
             return Ok((body, true));
         }
@@ -735,5 +738,37 @@ mod tests {
             out,
             "1. About rustls ml-kem\n   https://example.org/a\n   first\n"
         );
+    }
+
+    /// Frontera de `read_capped`: un cuerpo de exactamente `MAX_BODY` esta completo y no debe
+    /// anunciarse como cortado; uno de `MAX_BODY + 1` si, recortado al tope.
+    #[tokio::test]
+    async fn the_cut_flag_marks_only_a_body_that_lost_bytes() {
+        use axum::{Router, routing::get};
+        let app = Router::new()
+            .route("/exact", get(|| async { vec![b'a'; MAX_BODY] }))
+            .route("/over", get(|| async { vec![b'a'; MAX_BODY + 1] }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        let response = client
+            .get(format!("http://{addr}/exact"))
+            .send()
+            .await
+            .unwrap();
+        let (body, cut) = read_capped(response).await.unwrap();
+        assert_eq!(body.len(), MAX_BODY);
+        assert!(!cut, "a body of exactly MAX_BODY loses no byte");
+
+        let response = client
+            .get(format!("http://{addr}/over"))
+            .send()
+            .await
+            .unwrap();
+        let (body, cut) = read_capped(response).await.unwrap();
+        assert_eq!(body.len(), MAX_BODY);
+        assert!(cut, "one byte over the cap is a cut");
     }
 }
