@@ -17,6 +17,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}},
     {"name": "env", "description": "Value of an environment variable.",
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}}},
+    {"name": "umask", "description": "The process file creation mask, in octal."},
 ]
 
 
@@ -60,6 +61,10 @@ def call(request_id, name, args):
             text(request_id, "denied: %s" % error, error=True)
     elif name == "env":
         text(request_id, os.environ.get(args.get("name", ""), "<unset>"))
+    elif name == "umask":
+        current = os.umask(0)
+        os.umask(current)
+        text(request_id, "%03o" % current)
     else:
         send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": "unknown tool"}})
 

@@ -597,6 +597,7 @@ mcp: {
       readPaths: [], writePaths: [],    // además de cwd, /tmp y el sistema (solo lectura)
       sandbox: true,                    // Landlock como exec (por defecto)
       timeoutSecs: 120,
+      umask: "007",                     // máscara de creación (octal); debe cerrar escritura a otros
       trustedTools: ["get_status"],     // estas no piden aprobación
     },
   },
@@ -656,7 +657,8 @@ más:
 - Escritorio Xfce con LightDM e inicio automático como `estudio` (sin sudo); PipeWire + WirePlumber con ALSA,
   PulseAudio y JACK (la libjack de PipeWire está en `ld.so.conf`), `rtkit`, límites `rtprio 95` y `memlock`
   ilimitado para el grupo `audio`, y núcleo con `preempt=full threadirqs` (live y sistema instalado).
-- `/var/lib/openclaw-studio` (grupo `openclaw-studio`, setgid y ACL por defecto): carpeta compartida entre REAPER
+- `/var/lib/openclaw-studio` (grupo `openclaw-studio`, setgid; ambos lados crean con `umask 007`: el servidor MCP
+  por su opción `umask`, REAPER por su lanzador `~/.local/bin/reaper`): carpeta compartida entre REAPER
   (usuario del escritorio) y el agente (el Gateway y el bot de Telegram tienen ese grupo y permiso de escritura
   solo ahí).
 - Asistente `openclaw-studio-setup` (se abre en el primer inicio de sesión y está en el menú):
@@ -671,7 +673,7 @@ más:
 - El servidor MCP `reaper` ya está declarado en `/etc/openclaw/openclaw.json` del perfil; sus herramientas
   aparecen cuando el asistente termina. `get_status` y `get_context` no piden aprobación; el resto sí.
 - Verificado aquí: el asistente completo con un usuario real (rechazo sin `ACEPTO`, instalación, clon fijado,
-  `install.py`, ACL cruzada agente ↔ escritorio) con un paquete de REAPER simulado, porque reaper.fm está
+  `install.py`, escritura cruzada agente ↔ escritorio) con un paquete de REAPER simulado, porque reaper.fm está
   bloqueado en este entorno (por eso la suma SHA-256 del REAPER real no se fijó desde aquí); el servidor MCP de
   reaper-daemon arranca confinado con la configuración del perfil (51 herramientas) y responde `get_status`.
   El control real de REAPER solo se puede comprobar en un equipo con REAPER.

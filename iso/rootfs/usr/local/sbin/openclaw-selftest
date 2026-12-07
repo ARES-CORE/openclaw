@@ -146,16 +146,20 @@ if [ "$(cat /etc/openclaw/profile 2>/dev/null)" = studio ]; then
   else
     pass studio-kernel "arranque sin threadirqs (prueba); el instalado lo añade: $(grep -c threadirqs /etc/default/grub.d/zz-openclaw-studio.cfg) regla"
   fi
-  # What the agent writes, REAPER's user can change, and the reverse (setgid + default ACL).
+  # What the agent writes, REAPER's user can change, and the reverse: group + setgid, and both sides
+  # create with umask 007 (the reaper MCP server's "umask", the REAPER launcher).
   shared=/var/lib/openclaw-studio
-  a=$(runuser -u openclaw -- mktemp "$shared/selftest-agent.XXXXXX")
-  b=$(runuser -u estudio -- mktemp "$shared/selftest-desk.XXXXXX")
-  if runuser -u estudio -- sh -c "echo x >> '$a'" && runuser -u openclaw -- sh -c "echo y >> '$b'"; then
-    pass studio-share "carpeta compartida legible y escribible por el agente y por el escritorio"
+  a=$shared/selftest-agent.$$ b=$shared/selftest-desk.$$
+  if runuser -u openclaw -- sh -c "umask 007; echo a > '$a'" && runuser -u estudio -- sh -c "umask 007; echo b > '$b'" \
+     && runuser -u estudio -- sh -c "echo x >> '$a'" && runuser -u openclaw -- sh -c "echo y >> '$b'" \
+     && [ "$(stat -c %G "$a" "$b" | sort -u)" = openclaw-studio ]; then
+    pass studio-share "carpeta compartida: el agente y el escritorio se leen y escriben (grupo openclaw-studio)"
   else
-    fail studio-share "$(stat -c '%A %U:%G %n' "$a" "$b" 2>&1 | xargs); acl: $(getfacl -p "$shared" 2>/dev/null | xargs)"
+    fail studio-share "$(stat -c '%A %U:%G %n' "$shared" "$a" "$b" 2>&1 | xargs)"
   fi
   rm -f "$a" "$b"
+  umask_cfg=$(grep -c 'umask: "007"' /etc/openclaw/openclaw.json)
+  [ "$umask_cfg" = 1 ] || fail studio-umask "el servidor reaper no fija umask 007"
   gw=$(systemctl show -p SupplementaryGroups -p ReadWritePaths openclaw-gateway.service | xargs)
   if [[ $gw == *openclaw-studio* ]] && [[ $gw == *"/var/lib/openclaw-studio"* ]]; then
     pass studio-gateway "$gw"

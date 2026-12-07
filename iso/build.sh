@@ -134,7 +134,7 @@ if [ "$PROFILE" = studio ]; then
     # Low-latency audio: PipeWire for ALSA, PulseAudio and JACK clients, realtime scheduling.
     pipewire pipewire-pulse pipewire-alsa pipewire-jack wireplumber rtkit pavucontrol alsa-utils
     # The REAPER assistant and the reaper-daemon MCP server (pure Python standard library).
-    python3 xz-utils acl
+    python3 xz-utils
   )
 fi
 in_root apt-get install -y -q --no-install-recommends "${packages[@]}"
@@ -156,7 +156,7 @@ in_root systemctl enable openclaw-gateway.service openclaw-telegram.service syst
   openclaw-selftest.service systemd-oomd.service systemd-timesyncd.service fstrim.timer openclaw-apps-backup.timer \
   unattended-upgrades.service iwd.service
 if [ "$PROFILE" = studio ]; then
-  # Desktop user without sudo; it shares /var/lib/openclaw-studio with the agent (group + default ACL).
+  # Desktop user without sudo; it shares /var/lib/openclaw-studio with the agent (group, setgid, umask 007).
   in_root groupadd --system openclaw-studio
   in_root useradd --create-home --shell /bin/bash --comment "OpenClaw estudio" \
     --groups audio,video,render,openclaw-studio estudio

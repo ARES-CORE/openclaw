@@ -256,3 +256,12 @@
 - **Regla:** el ISO no lo trae; un asistente lo descarga del sitio oficial solo tras escribir `ACEPTO`, lo instala
   por usuario, guarda la suma SHA-256 y permite exigir una (`REAPER_SHA256`). Si el host de descarga no es
   alcanzable desde el entorno de construcción, se dice y no se inventa la suma.
+
+## 39. ACL que desaparecen en el live
+- **Error:** la autoprueba del ISO estudio falló en `studio-share`: los archivos del agente no eran escribibles por
+  el escritorio. La carpeta tenía ACL por defecto en el árbol de construcción, pero no en el sistema arrancado.
+- **Causa raíz:** `mksquashfs` no guarda los ACL (`system.posix_acl_*`) y el overlay del live los rechaza
+  (`setfacl: Operation not supported`), así que ni el archivo ni `tmpfiles` al arrancar podían ponerlos.
+- **Regla:** compartir entre usuarios con grupo + setgid + `umask 007` en cada proceso que escribe (opción `umask`
+  del servidor MCP, lanzador de REAPER), no con ACL; reproducir el montaje del live (squashfs + overlay sobre
+  tmpfs) antes de dar por buena una suposición sobre el sistema de archivos.

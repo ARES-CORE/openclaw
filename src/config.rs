@@ -50,6 +50,9 @@ pub struct McpServerConfig {
     pub sandbox: bool,
     /// Seconds a start or a tool call may take.
     pub timeout_secs: u64,
+    /// File creation mask for the server, in octal (e.g. "007" to share a folder with a group).
+    /// Unset: inherited (the Gateway's 077). It must keep files closed to others.
+    pub umask: Option<String>,
     /// The server's own tool names that run without asking (read-only tools); every other call
     /// waits for the user's approval, as `exec` does.
     pub trusted_tools: Vec<String>,
@@ -68,6 +71,7 @@ impl Default for McpServerConfig {
             write_paths: Vec::new(),
             sandbox: true,
             timeout_secs: 120,
+            umask: None,
             trusted_tools: Vec::new(),
         }
     }

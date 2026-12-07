@@ -23,6 +23,8 @@
         cwd: "/var/lib/openclaw-studio/agent",
         writePaths: ["/var/lib/openclaw-studio/reaper-daemon"],
         timeoutSecs: 120,
+        // Files it creates stay read/write for the openclaw-studio group (REAPER's side).
+        umask: "007",
         // Read-only status: no question each time. Everything else asks first, like exec.
         trustedTools: ["get_status", "get_context"],
       },

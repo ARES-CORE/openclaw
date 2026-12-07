@@ -73,10 +73,24 @@ struct State {
 
 struct Server {
     name: String,
+    /// Validated `umask` from the config.
+    umask: Option<u32>,
     config: McpServerConfig,
     state: Mutex<State>,
     /// Last tool list, readable while a call holds `state`.
     tools: RwLock<Vec<RemoteTool>>,
+}
+
+/// Parse an octal file creation mask ("007", "0027"); it must deny others write access.
+pub fn parse_umask(text: &str) -> Result<u32> {
+    let mask = u32::from_str_radix(text.trim(), 8)
+        .ok()
+        .filter(|mask| *mask <= 0o777)
+        .with_context(|| format!("umask `{text}` is not an octal mask such as 007"))?;
+    if mask & 0o002 == 0 {
+        bail!("umask `{text}` would let other users write the server's files");
+    }
+    Ok(mask)
 }
 
 /// The configured MCP servers.
@@ -127,8 +141,16 @@ impl Mcp {
                     tracing::warn!("mcp server `{name}` skipped: no command");
                     return None;
                 }
+                let umask = match server.umask.as_deref().map(parse_umask).transpose() {
+                    Ok(umask) => umask,
+                    Err(error) => {
+                        tracing::warn!("mcp server `{name}` skipped: {error}");
+                        return None;
+                    }
+                };
                 Some(Server {
                     name: name.clone(),
+                    umask,
                     config: server.clone(),
                     state: Mutex::new(State {
                         stale: true,
@@ -349,6 +371,16 @@ impl Mcp {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(unix)]
+        if let Some(mask) = server.umask {
+            // SAFETY: umask(2) is async-signal-safe and touches no memory of the parent.
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::umask(mask as libc::mode_t);
+                    Ok(())
+                });
+            }
+        }
         let mut child = cmd
             .spawn()
             .with_context(|| format!("cannot start `{}`", config.command))?;
@@ -671,6 +703,16 @@ fn clip_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn umask_must_close_files_to_others() {
+        assert_eq!(parse_umask("007").unwrap(), 0o007);
+        assert_eq!(parse_umask("0027").unwrap(), 0o027);
+        assert!(parse_umask("000").is_err());
+        assert!(parse_umask("020").is_err());
+        assert!(parse_umask("1777").is_err());
+        assert!(parse_umask("abc").is_err());
+    }
 
     #[test]
     fn names() {

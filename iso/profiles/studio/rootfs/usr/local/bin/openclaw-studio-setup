@@ -10,7 +10,8 @@
 # REAPER is commercial software by Cockos (60-day evaluation, then a license). This script never
 # installs it without an explicit "ACEPTO" and installs it only for this user (~/.local/opt/REAPER).
 set -euo pipefail
-umask 022
+# Shared with the agent through the openclaw-studio group (see /etc/tmpfiles.d/openclaw-studio.conf).
+umask 007
 export LC_ALL=C.UTF-8
 
 REAPER_VERSION=7.86
@@ -110,13 +111,16 @@ PY
   mv "$work/x/reaper_linux_x86_64/REAPER" "$REAPER_HOME.new"
   rm -rf "$REAPER_HOME"
   mv "$REAPER_HOME.new" "$REAPER_HOME"
-  ln -sfn "$REAPER_HOME/reaper" "$HOME/.local/bin/reaper"
+  # Launcher: REAPER's bridge files must stay writable for the agent's group.
+  rm -f "$HOME/.local/bin/reaper"
+  printf '#!/bin/sh\numask 007\nexec "%s/reaper" "$@"\n' "$REAPER_HOME" > "$HOME/.local/bin/reaper"
+  chmod 0755 "$HOME/.local/bin/reaper"
   cat > "$HOME/.local/share/applications/reaper.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=REAPER
 Comment=Digital Audio Workstation
-Exec=$REAPER_HOME/reaper %F
+Exec=$HOME/.local/bin/reaper %F
 Icon=audio-x-generic
 Terminal=false
 Categories=AudioVideo;Audio;AudioVideoEditing;
@@ -145,6 +149,9 @@ else
 fi
 git -C "$DAEMON_DIR" -c advice.detachedHead=false checkout --quiet --detach "$DAEMON_COMMIT"
 [ "$(git -C "$DAEMON_DIR" rev-parse HEAD)" = "$DAEMON_COMMIT" ] || die "reaper-daemon no quedó en $DAEMON_COMMIT"
+# Both sides write here: group read/write everywhere, new entries inherit the group.
+chmod -R g+rwX "$DAEMON_DIR"
+find "$DAEMON_DIR" -type d -exec chmod g+s {} +
 say "reaper-daemon en $DAEMON_DIR (commit $DAEMON_COMMIT)."
 
 # 3. The bridge loads with REAPER. Disk writes stay off unless the user turns them on.
@@ -160,7 +167,7 @@ mkdir -p "$RESOURCE_DIR/Scripts"
 touch "$STATE/setup-done"
 say ""
 if ask_yes "¿Abrir REAPER ahora?"; then
-  nohup "$REAPER_HOME/reaper" >/dev/null 2>&1 &
+  nohup "$HOME/.local/bin/reaper" >/dev/null 2>&1 &
   say "Esperando a que el puente responda (hasta 90 s)..."
   for _ in $(seq 1 45); do
     if (cd "$DAEMON_DIR" && python3 -s -E reaperd.py status 2>/dev/null | grep -q CONNECTED); then
