@@ -15,6 +15,7 @@ export LC_ALL=C
 OPENCLAW_STATE=${OPENCLAW_STATE_DIR:-/var/lib/openclaw}
 APPS_STATE=${OPENCLAW_APPS_STATE:-/var/lib/openclaw-apps}
 ACCESS=${OPENCLAW_ACCESS_DIR:-/var/lib/openclaw-access}
+BACKUPS=${OPENCLAW_APPS_BACKUPS:-/var/lib/openclaw-apps-backups}
 NGINX=/etc/nginx
 APPS=(engram invoiceninja ollama searxng supabase univer)
 CORE=(openclaw-gateway.service nginx.service openclaw-tls.service systemd-networkd.service
@@ -104,11 +105,36 @@ check_packages() {
   if [ -n "$out" ]; then say fail paquetes "instalación interrumpida"; else say ok paquetes consistentes; fi
 }
 
+# Containers of a running app that report unhealthy or keep restarting (the project is the app name).
+check_containers() {
+  local app=$1 bad
+  have docker || return
+  bad=$(docker ps -a --filter "label=com.docker.compose.project=$app" --format '{{.Names}} {{.Status}}' 2>/dev/null |
+        grep -E '\(unhealthy\)|Restarting|Exited \([1-9]' | cut -d' ' -f1 | xargs)
+  if [ -n "$bad" ]; then say fail "contenedores $app" "con problemas: $bad (sudo openclaw-apps logs $app)"
+  else say ok "contenedores $app" sanos; fi
+}
+
+# The newest backup of each enabled app with data (daily, by openclaw-apps-backup.timer).
+check_backups() {
+  local app newest age
+  for app in $(enabled_apps); do
+    case $app in ollama|searxng) continue ;; esac
+    newest=$(find "$BACKUPS" -maxdepth 1 -name "$app-*.tar" -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1)
+    if [ -z "$newest" ]; then say warn "respaldo $app" "ninguno todavía (sudo openclaw-apps backup $app)"; continue; fi
+    age=$(( ($(date +%s) - ${newest%.*}) / 86400 ))
+    if [ "$age" -le 2 ]; then say ok "respaldo $app" "hace $age días"
+    else say warn "respaldo $app" "el último tiene $age días (journalctl -u openclaw-apps-backup)"; fi
+  done
+}
+
 check_apps() {
   local app any=0
   for app in $(enabled_apps); do
     any=1
-    if active "openclaw-app@$app.service"; then say ok "app $app" activa
+    if active "openclaw-app@$app.service"; then
+      say ok "app $app" activa
+      check_containers "$app"
     else say fail "app $app" "activada pero $(systemctl is-active "openclaw-app@$app.service" 2>/dev/null)"; fi
   done
   if [ "$any" = 1 ]; then
@@ -157,6 +183,7 @@ check_all() {
   check_time
   check_packages
   check_apps
+  check_backups
   check_permissions
 }
 

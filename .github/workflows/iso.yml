@@ -131,7 +131,7 @@ jobs:
           for f in iso/build.sh iso/test-boot.sh iso/test-apps.sh iso/test-local-apps.sh iso/apps/stage.sh iso/rootfs/usr/local/sbin/*; do
             bash -n "$f"
           done
-          shellcheck -S warning iso/build.sh iso/test-boot.sh iso/test-apps.sh iso/test-local-apps.sh iso/apps/stage.sh iso/rootfs/usr/local/sbin/* iso/rootfs/etc/profile.d/openclaw.sh
+          shellcheck -S warning iso/build.sh iso/test-boot.sh iso/test-apps.sh iso/test-local-apps.sh iso/apps/stage.sh iso/rootfs/usr/local/sbin/* iso/rootfs/etc/profile.d/openclaw.sh iso/profiles/studio/rootfs/usr/local/bin/openclaw-studio-setup
 
       - name: Compose files are valid
         run: |

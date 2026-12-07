@@ -125,12 +125,13 @@ la idempotencia y el endpoint HTTP.
 - Nueva herramienta: agregar su `ToolSpec` en `all_specs()` y su rama en `tools::run`.
 - Nuevo proveedor con API propia: nueva variante en `ProviderKind` y su adaptador en `provider.rs`.
 - Nuevo método del Gateway: rama en `gateway::dispatch` y su nombre en `METHODS`.
-- Nuevo canal (Telegram, Discord…): módulo que llame a `Agent::run_turn` con su clave de sesión.
+- Nuevo canal (Discord…): módulo que llame a `Agent::run_turn` con su clave de sesión (Telegram: `src/telegram.rs`).
+- Nuevas herramientas sin tocar código: un servidor MCP en `mcp.servers` (sección 16).
 - Cambio de esquema SQLite: nuevo bloque `if version < N` en `Store::init` y subir `SCHEMA_VERSION`.
 
 ## 10. Pendiente respecto al OpenClaw original
 
-Streaming token a token, canales de mensajería, identidad de dispositivo y emparejamiento, roles `node`,
+Streaming token a token, canales de mensajería distintos de Telegram, identidad de dispositivo y emparejamiento, roles `node`,
 plugins, cron, subagentes, compactación de contexto. (La ventana de chat web ya existe: sección 14.)
 
 ## 11. Reversa
@@ -203,7 +204,8 @@ sudo iso/build.sh                     # resultado: build/openclaw-<versión>-amd
 sudo WITH_FIRMWARE=1 iso/build.sh     # añade linux-firmware (wifi, GPU); el ISO crece unos 500 MB
 ```
 
-Variables: `SUITE`, `MIRROR`, `SECURITY_MIRROR`, `WORK`, `OUT`, `OPENCLAW_BIN`, `SOURCE_DATE_EPOCH`.
+Variables: `SUITE`, `MIRROR`, `SECURITY_MIRROR`, `WORK`, `OUT`, `OPENCLAW_BIN`, `SOURCE_DATE_EPOCH`,
+`PROFILE` (`server` por defecto; `studio`: sección 16).
 
 ### Probar
 
@@ -576,3 +578,112 @@ el endurecimiento del servicio, y escribe `OPENCLAW-SELFTEST: PASS|FAIL` en la c
 - Quitar el respaldo local: `fallbacks: []` en `/etc/openclaw/openclaw.json` y `sudo openclaw-apps disable ollama`.
 - Quitar la web: `tools.deny: ["web_fetch", "web_search"]`; `sudo openclaw-apps disable searxng`.
 - Retirar una app propia: "Retirar" en el kiosko (o `published: false` en su `app.json`).
+
+## 16. MCP, Telegram, respaldos de apps y perfil estudio
+
+### Servidores MCP (herramientas externas)
+Cualquier servidor MCP que se arranque como comando local se declara en `openclaw.json`; sus herramientas
+aparecen como `mcp__<servidor>__<herramienta>` y pasan por la misma aprobación y el mismo aislamiento que `exec`.
+
+```json5
+mcp: {
+  servers: {
+    reaper: {
+      command: "/usr/bin/python3",
+      args: ["-s", "-E", "/ruta/reaper-daemon/reaper_mcp.py"],
+      env: { REAPER_DAEMON_ROOT: "/ruta/reaper-daemon" },   // valores fijos, no secretos
+      envFrom: ["NOMBRE_VAR"],          // variables que pasan del entorno del Gateway (p. ej. una clave del .env)
+      cwd: "/ruta/de/trabajo",          // su HOME; por defecto el workspace
+      readPaths: [], writePaths: [],    // además de cwd, /tmp y el sistema (solo lectura)
+      sandbox: true,                    // Landlock como exec (por defecto)
+      timeoutSecs: 120,
+      trustedTools: ["get_status"],     // estas no piden aprobación
+    },
+  },
+},
+```
+
+- Transporte stdio (JSON-RPC 2.0 por líneas, protocolo `2025-06-18`): `initialize`, `tools/list` paginado,
+  `tools/call`; responde `ping` y recarga la lista con `notifications/tools/list_changed`.
+- Entorno vacío salvo `PATH`, `HOME`, `TMPDIR`, `env` y `envFrom`: las claves del Gateway no llegan al servidor.
+- Arranque perezoso; si no arranca, sus herramientas no aparecen y se reintenta a los 60 s; si se cuelga o muere,
+  se mata su grupo de procesos y la siguiente llamada lo arranca de nuevo. Mensajes ≤ 8 MiB, resultados ≤ 64 KiB.
+- Aprobación: igual que `exec` (`tools.autoApprove`, `tools.requireApproval`, `tools.deny` aplican a los nombres
+  `mcp__…`); `trustedTools` salta la pregunta salvo que el nombre esté en `requireApproval`.
+- Probar: `openclaw tools list` y `openclaw tools call mcp__<servidor>__<herramienta> --input '{…}'`.
+- Prueba automática: `cargo test --test mcp` (servidor real `tests/fixtures/mcp_server.py`: llamadas, errores,
+  cuelgue, caída, entorno, confinamiento Landlock y aprobación por el bucle del agente).
+
+### Telegram
+`openclaw telegram` (en el ISO, `openclaw-telegram.service`) atiende un bot por *long polling*: solo conexiones
+de salida, ningún puerto abierto.
+
+1. Crear el bot con @BotFather y guardar su token: `sudo openclaw-setkey TELEGRAM_BOT_TOKEN` (queda en
+   `/var/lib/openclaw/.env`, 600; nunca en `openclaw.json`). El servicio arranca solo cuando el token existe.
+2. Escribir al bot: como el chat no está autorizado, contesta una vez con su id.
+3. Autorizarlo: `telegram: { allowedChatIds: [123456789] }` en `/etc/openclaw/openclaw.json` (o
+   `TELEGRAM_ALLOWED_CHAT_IDS=123,456` en el `.env`) y `sudo systemctl restart openclaw-telegram`.
+
+Comandos: `/id`, `/nuevo` (conversación nueva), `/ayuda`. Lo que pide aprobación llega con botones
+Aprobar/Rechazar; solo cuentan los del mismo chat autorizado; sin respuesta en 10 minutos se rechaza. Los errores
+de red nunca muestran la URL (lleva el token). Prueba: `cargo test --test telegram` (API de Telegram simulada,
+modelo simulado, bucle real).
+
+### Apps: endurecimiento y respaldos
+- Cada app recibe `openclaw-hardening.yml` (generado, cargado el último por `COMPOSE_FILE`): `no-new-privileges`,
+  `pids_limit: 4096`, `stop_grace_period: 60s` en todos sus contenedores. Univer, Invoice Ninja y Engram tienen
+  healthcheck; Engram espera a que Qdrant esté sano.
+- Respaldo en frío (para la app, copia la carpeta de la app y cada volumen, la vuelve a arrancar):
+
+```bash
+sudo openclaw-apps backup supabase       # /var/lib/openclaw-apps-backups/supabase-<fecha>.tar (600)
+sudo openclaw-apps backups               # lista
+sudo openclaw-apps restore supabase /var/lib/openclaw-apps-backups/supabase-<fecha>.tar   # pide confirmar
+```
+
+- `openclaw-apps-backup.timer`: diario a las 03:40 respalda las apps activas (Ollama y SearXNG no: se
+  regeneran); conserva 7 por app (`OPENCLAW_APPS_BACKUP_KEEP`). El doctor avisa si no hay respaldo o tiene más
+  de 2 días y si algún contenedor está `unhealthy`, reiniciándose o salió con error.
+- Los respaldos contienen los secretos de la app (`.env`): cópialos fuera del equipo cifrados.
+- Verificado en vivo (`iso/test-apps.sh`): Univer, Invoice Ninja y Supabase con endurecimiento en todos los
+  contenedores; respaldo, cambio posterior, restauración y datos de vuelta al momento del respaldo (filas de
+  Supabase, facturas de Invoice Ninja). Engram no compila en este entorno: no ejecutado.
+
+### Perfil estudio (REAPER)
+`sudo PROFILE=studio iso/build.sh` → `build/openclaw-<versión>-studio-amd64.iso`. Es el perfil servidor completo
+más:
+
+- Escritorio Xfce con LightDM e inicio automático como `estudio` (sin sudo); PipeWire + WirePlumber con ALSA,
+  PulseAudio y JACK (la libjack de PipeWire está en `ld.so.conf`), `rtkit`, límites `rtprio 95` y `memlock`
+  ilimitado para el grupo `audio`, y núcleo con `preempt=full threadirqs` (live y sistema instalado).
+- `/var/lib/openclaw-studio` (grupo `openclaw-studio`, setgid y ACL por defecto): carpeta compartida entre REAPER
+  (usuario del escritorio) y el agente (el Gateway y el bot de Telegram tienen ese grupo y permiso de escritura
+  solo ahí).
+- Asistente `openclaw-studio-setup` (se abre en el primer inicio de sesión y está en el menú):
+  1. muestra las condiciones de REAPER (comercial, 60 días de evaluación) y solo sigue si se escribe `ACEPTO`;
+  2. descarga REAPER 7.86 de reaper.fm por HTTPS, guarda su SHA-256 y lo instala solo para ese usuario en
+     `~/.local/opt/REAPER` (extracción con el filtro `data` de Python: sin rutas absolutas, `..` ni enlaces
+     fuera). Para exigir una suma conocida: `REAPER_SHA256=<suma> openclaw-studio-setup`;
+  3. clona reaper-daemon fijado al commit `7b56f2a9a6d18585f236dad4b4e339486a31d2f5` (MIT) en
+     `/var/lib/openclaw-studio/reaper-daemon` y ejecuta su `setup/install.py`;
+  4. pregunta por los tres permisos de escritura (render/captura, guardar proyecto, preferencias): apagados salvo
+     que se diga sí.
+- El servidor MCP `reaper` ya está declarado en `/etc/openclaw/openclaw.json` del perfil; sus herramientas
+  aparecen cuando el asistente termina. `get_status` y `get_context` no piden aprobación; el resto sí.
+- Verificado aquí: el asistente completo con un usuario real (rechazo sin `ACEPTO`, instalación, clon fijado,
+  `install.py`, ACL cruzada agente ↔ escritorio) con un paquete de REAPER simulado, porque reaper.fm está
+  bloqueado en este entorno (por eso la suma SHA-256 del REAPER real no se fijó desde aquí); el servidor MCP de
+  reaper-daemon arranca confinado con la configuración del perfil (51 herramientas) y responde `get_status`.
+  El control real de REAPER solo se puede comprobar en un equipo con REAPER.
+- Autoprueba en QEMU: `SELFTEST=1 KERNEL_ARGS="preempt=full threadirqs" iso/test-boot.sh
+  build/openclaw-<versión>-studio-amd64.iso bios` añade las comprobaciones `studio-*` (sesión con PipeWire,
+  límites, núcleo, carpeta compartida, unidades, asistente `--check`).
+
+### Reversa
+- MCP: quitar `mcp.servers` de la configuración (o `enabled: false` por servidor).
+- Telegram: `sudo systemctl disable --now openclaw-telegram` y borrar `TELEGRAM_BOT_TOKEN` del `.env`.
+- Respaldos: `sudo systemctl disable --now openclaw-apps-backup.timer`; endurecimiento de una app: quitar
+  `openclaw-hardening.yml` de su `COMPOSE_FILE` en `.env` (se regenera con `init`/`enable`).
+- Estudio: construir sin `PROFILE`. En un sistema ya instalado: `openclaw-studio-setup` no tiene desinstalador;
+  borrar `~/.local/opt/REAPER`, `/var/lib/openclaw-studio/reaper-daemon` y el bloque marcado de
+  `~/.config/REAPER/Scripts/__startup.lua` (`python3 setup/install.py --uninstall` en el clon).

@@ -7,6 +7,7 @@
 #   SELFTEST=1 iso/test-boot.sh <iso> bios|uefi     also run the in-system self-test (openclaw.selftest=1):
 #     services, Gateway and chat window, system doctor, broker as the openclaw user, Landlock sandbox,
 #     firewall, zram, oomd; it prints "OPENCLAW-SELFTEST: PASS|FAIL" on the serial console.
+#   KERNEL_ARGS="preempt=full threadirqs" adds kernel arguments to the self-test boot (studio profile).
 set -euo pipefail
 
 iso=${1:?usage: test-boot.sh <iso|disk.img> [bios|uefi]}
@@ -47,7 +48,7 @@ if [ "$selftest" = 1 ]; then
   xorriso -osirrox on -indev "$iso" -extract /casper/vmlinuz "$boot_files/vmlinuz" \
     -extract /casper/initrd "$boot_files/initrd" >/dev/null 2>&1
   media+=(-kernel "$boot_files/vmlinuz" -initrd "$boot_files/initrd"
-          -append "boot=casper console=ttyS0,115200n8 openclaw.selftest=1 ---")
+          -append "boot=casper console=ttyS0,115200n8 openclaw.selftest=1 ${KERNEL_ARGS:-} ---")
 fi
 
 : > "$log"

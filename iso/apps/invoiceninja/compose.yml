@@ -22,6 +22,13 @@ services:
       - app_storage:/var/www/html/storage:ro
     depends_on:
       app: { condition: service_healthy }
+    healthcheck:
+      # The app answers 302 to its public URL (TLS front); judge only nginx's own status line, so a
+      # 502 from a dead PHP backend still counts as unhealthy.
+      test: ["CMD-SHELL", "wget -q -S --spider http://127.0.0.1/ 2>&1 | grep -q 'HTTP/1.[01] [23]0[0-9]'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
     restart: unless-stopped
 
   mysql:

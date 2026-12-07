@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily backup of the OpenClaw apps' data
+Documentation=file:/usr/share/doc/openclaw/MANUAL.md
+After=docker.service
+ConditionPathIsDirectory=/var/lib/openclaw-apps
+
+[Service]
+Type=oneshot
+# Each app stops for its copy and runs again right after (consistent databases).
+ExecStart=/usr/local/sbin/openclaw-apps backup-all
+Nice=10
+IOSchedulingClass=idle

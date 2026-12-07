@@ -1,0 +1,177 @@
+#!/bin/bash
+# OpenClaw studio: install REAPER for this desktop user once they accept its license, then clone and
+# wire reaper-daemon so the agent (Telegram or the chat window) can drive REAPER through MCP.
+#
+#   openclaw-studio-setup                 guided setup (asks before every step that matters)
+#   openclaw-studio-setup --check         check the prerequisites only; downloads nothing
+#   openclaw-studio-setup --first-login   from the desktop autostart: opens the guided setup in a
+#                                         terminal once, until it has finished
+#
+# REAPER is commercial software by Cockos (60-day evaluation, then a license). This script never
+# installs it without an explicit "ACEPTO" and installs it only for this user (~/.local/opt/REAPER).
+set -euo pipefail
+umask 022
+export LC_ALL=C.UTF-8
+
+REAPER_VERSION=7.86
+REAPER_URL=https://www.reaper.fm/files/7.x/reaper786_linux_x86_64.tar.xz
+REAPER_LICENSE_URL=https://www.reaper.fm/purchase.php
+# Optional: the expected SHA-256 of the tarball (export REAPER_SHA256=... to enforce it).
+REAPER_SHA256=${REAPER_SHA256:-}
+DAEMON_REPO=https://github.com/wretcher207/reaper-daemon.git
+DAEMON_COMMIT=7b56f2a9a6d18585f236dad4b4e339486a31d2f5
+STUDIO=/var/lib/openclaw-studio
+DAEMON_DIR=$STUDIO/reaper-daemon
+STATE=${XDG_CONFIG_HOME:-$HOME/.config}/openclaw-studio
+REAPER_HOME=$HOME/.local/opt/REAPER
+RESOURCE_DIR=${REAPER_RESOURCE_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/REAPER}
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+ask_yes() {  # ask_yes "question" -> 0 only for an explicit s/si/y/yes
+  local answer
+  read -r -p "$1 [s/N] " answer || return 1
+  [[ ${answer,,} =~ ^(s|si|sí|y|yes)$ ]]
+}
+
+check() {
+  local problems=()
+  [ "$(id -u)" != 0 ] || problems+=("no se ejecuta como root: úsalo con el usuario del escritorio")
+  for tool in python3 git curl tar sha256sum; do
+    command -v "$tool" >/dev/null || problems+=("falta $tool")
+  done
+  python3 -c 'import sys, tarfile; sys.exit(0 if hasattr(tarfile, "data_filter") else 1)' 2>/dev/null \
+    || problems+=("python3 sin tarfile.data_filter (se necesita 3.12 o posterior)")
+  id -nG | tr ' ' '\n' | grep -qx openclaw-studio || problems+=("el usuario $(id -un) no está en el grupo openclaw-studio")
+  id -nG | tr ' ' '\n' | grep -qx audio || problems+=("el usuario $(id -un) no está en el grupo audio")
+  [ -d "$STUDIO" ] && [ -w "$STUDIO" ] || problems+=("$STUDIO no existe o no tiene permiso de escritura")
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf 'no listo: %s\n' "${problems[@]}"
+    return 1
+  fi
+  say "listo: REAPER $REAPER_VERSION y reaper-daemon $DAEMON_COMMIT se pueden instalar para $(id -un)"
+}
+
+case "${1:-}" in
+  --check) check; exit ;;
+  --first-login)
+    [ -f "$STATE/setup-done" ] && exit 0
+    exec xfce4-terminal --title "OpenClaw estudio" --hold -x "$0" ;;
+  "") ;;
+  *) die "uso: $0 [--check|--first-login]" ;;
+esac
+
+check || die "corrige lo anterior y vuelve a ejecutar $0"
+mkdir -p "$STATE"
+
+say "== OpenClaw estudio"
+say "Este asistente instala REAPER $REAPER_VERSION (de Cockos, descargado de reaper.fm) solo para"
+say "el usuario $(id -un), y conecta el agente de OpenClaw con REAPER mediante reaper-daemon."
+say ""
+say "REAPER es software comercial: puedes evaluarlo 60 días; después necesitas una licencia."
+say "Condiciones: $REAPER_LICENSE_URL"
+say ""
+
+# 1. REAPER: only after an explicit acceptance of its license.
+if [ -x "$REAPER_HOME/reaper" ]; then
+  say "REAPER ya está instalado en $REAPER_HOME."
+else
+  answer=""
+  read -r -p 'Escribe ACEPTO si aceptas la licencia de REAPER (otra cosa cancela): ' answer || true
+  [ "$answer" = ACEPTO ] || { say "Cancelado: no se instaló nada."; exit 1; }
+  date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/reaper-license-accepted"
+
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  say "Descargando $REAPER_URL"
+  curl --proto '=https' --tlsv1.2 --fail --location --max-filesize 209715200 \
+    --retry 3 --connect-timeout 20 -o "$work/reaper.tar.xz" "$REAPER_URL"
+  sum=$(sha256sum "$work/reaper.tar.xz" | cut -d' ' -f1)
+  if [ -n "$REAPER_SHA256" ] && [ "$sum" != "$REAPER_SHA256" ]; then
+    die "la suma SHA-256 no coincide (esperada $REAPER_SHA256, obtenida $sum); no se instala"
+  fi
+  printf '%s  %s\n' "$sum" "${REAPER_URL##*/}" > "$STATE/reaper.sha256"
+  say "SHA-256: $sum (guardada en $STATE/reaper.sha256)"
+
+  # Python's "data" filter refuses absolute paths, "..", links out of the tree and device files.
+  python3 -I - "$work/reaper.tar.xz" "$work/x" <<'PY'
+import sys, tarfile
+archive, dest = sys.argv[1], sys.argv[2]
+with tarfile.open(archive, "r:xz") as tar:
+    for member in tar.getmembers():
+        top = member.name.split("/", 1)[0]
+        if top != "reaper_linux_x86_64":
+            sys.exit(f"entrada inesperada en el archivo: {member.name}")
+    tar.extractall(dest, filter="data")
+PY
+  [ -x "$work/x/reaper_linux_x86_64/REAPER/reaper" ] || die "el archivo no trae REAPER/reaper"
+  mkdir -p "$(dirname "$REAPER_HOME")" "$HOME/.local/bin" "$HOME/.local/share/applications"
+  rm -rf "$REAPER_HOME.new"
+  mv "$work/x/reaper_linux_x86_64/REAPER" "$REAPER_HOME.new"
+  rm -rf "$REAPER_HOME"
+  mv "$REAPER_HOME.new" "$REAPER_HOME"
+  ln -sfn "$REAPER_HOME/reaper" "$HOME/.local/bin/reaper"
+  cat > "$HOME/.local/share/applications/reaper.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=REAPER
+Comment=Digital Audio Workstation
+Exec=$REAPER_HOME/reaper %F
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;AudioVideoEditing;
+EOF
+  rm -rf "$work"
+  trap - EXIT
+  say "REAPER $REAPER_VERSION instalado en $REAPER_HOME."
+  for doc in "$REAPER_HOME"/*[Ll][Ii][Cc][Ee][Nn][Ss][Ee]* "$REAPER_HOME"/*[Ee][Uu][Ll][Aa]*; do
+    [ -f "$doc" ] && say "Licencia incluida: $doc"
+  done
+fi
+
+# 2. reaper-daemon, pinned to a reviewed commit.
+if [ -d "$DAEMON_DIR/.git" ]; then
+  origin=$(git -C "$DAEMON_DIR" remote get-url origin 2>/dev/null || true)
+  [ "$origin" = "$DAEMON_REPO" ] || die "$DAEMON_DIR es otro repositorio ($origin); no se toca"
+  if [ "$(git -C "$DAEMON_DIR" rev-parse HEAD)" != "$DAEMON_COMMIT" ]; then
+    git -C "$DAEMON_DIR" fetch --quiet origin
+  fi
+elif [ -e "$DAEMON_DIR" ] && [ -n "$(ls -A "$DAEMON_DIR" 2>/dev/null)" ]; then
+  die "$DAEMON_DIR existe y no es un clon de reaper-daemon; no se toca"
+else
+  say "Clonando reaper-daemon"
+  rmdir "$DAEMON_DIR" 2>/dev/null || true
+  git clone --quiet --no-checkout "$DAEMON_REPO" "$DAEMON_DIR"
+fi
+git -C "$DAEMON_DIR" -c advice.detachedHead=false checkout --quiet --detach "$DAEMON_COMMIT"
+[ "$(git -C "$DAEMON_DIR" rev-parse HEAD)" = "$DAEMON_COMMIT" ] || die "reaper-daemon no quedó en $DAEMON_COMMIT"
+say "reaper-daemon en $DAEMON_DIR (commit $DAEMON_COMMIT)."
+
+# 3. The bridge loads with REAPER. Disk writes stay off unless the user turns them on.
+say ""
+say "Tres permisos están apagados hasta que digas lo contrario (se pueden cambiar luego):"
+flags=()
+if ask_yes "1) ¿Permitir renderizar y capturar audio (necesario para medir)?"; then flags+=(--allow-audio-writes); else flags+=(--no-audio-writes); fi
+if ask_yes "2) ¿Permitir guardar el proyecto (sobrescribe el .rpp; Ctrl+Z no lo deshace)?"; then flags+=(--allow-project-save); else flags+=(--no-project-save); fi
+if ask_yes "3) ¿Permitir cambiar preferencias de REAPER?"; then flags+=(--allow-preference-writes); else flags+=(--no-preference-writes); fi
+mkdir -p "$RESOURCE_DIR/Scripts"
+(cd "$DAEMON_DIR" && python3 -s -E setup/install.py --bridge-root "$DAEMON_DIR" --resource-dir "$RESOURCE_DIR" "${flags[@]}")
+
+touch "$STATE/setup-done"
+say ""
+if ask_yes "¿Abrir REAPER ahora?"; then
+  nohup "$REAPER_HOME/reaper" >/dev/null 2>&1 &
+  say "Esperando a que el puente responda (hasta 90 s)..."
+  for _ in $(seq 1 45); do
+    if (cd "$DAEMON_DIR" && python3 -s -E reaperd.py status 2>/dev/null | grep -q CONNECTED); then
+      say "Puente conectado. Pide al agente por Telegram o en la ventana de chat, por ejemplo:"
+      say "  \"¿qué proyecto tengo abierto en REAPER?\""
+      exit 0
+    fi
+    sleep 2
+  done
+  say "REAPER no respondió todavía. Si es su primer arranque, ciérralo (Archivo → Salir) y ábrelo"
+  say "de nuevo; luego comprueba con: cd $DAEMON_DIR && python3 reaperd.py status"
+else
+  say "Listo. Abre REAPER desde el menú cuando quieras; el agente lo usará mientras esté abierto."
+fi
