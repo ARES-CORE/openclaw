@@ -1,5 +1,5 @@
 [Unit]
-Description=OpenClaw app management socket (list, status, enable, disable)
+Description=OpenClaw system management socket (apps list, status, enable, disable; doctor, repair)
 Documentation=file:///usr/share/doc/openclaw/MANUAL.md
 
 [Socket]

@@ -1,31 +1,45 @@
 //! Gateway: one port serving the WebSocket control plane (protocol v4 frames:
-//! `req`/`res`/`event`, `connect.challenge` → `connect` → `hello-ok`) and HTTP
-//! endpoints (`/health`, optional OpenAI-compatible `/v1/chat/completions`).
+//! `req`/`res`/`event`, `connect.challenge` → `connect` → `hello-ok`), the chat window
+//! (`/`, `/app.js`, `/app.css`) and HTTP endpoints (`/health`, optional OpenAI-compatible
+//! `/v1/chat/completions`).
 
 use crate::agent::{Agent, AgentEvent};
+use crate::approval::{ApprovalRequest, Approver};
 use crate::config::{AuthMode, Config};
 use anyhow::{Context, Result, bail};
 use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 pub const PROTOCOL_VERSION: u64 = 4;
 const MAX_PREAUTH_PAYLOAD: usize = 64 * 1024;
-const MAX_PAYLOAD: usize = 25 * 1024 * 1024;
+/// Largest WebSocket frame, also before authentication (a chat message is far smaller).
+const MAX_PAYLOAD: usize = 1024 * 1024;
+/// Open WebSocket connections at the same time.
+const MAX_CONNECTIONS: usize = 64;
+/// Requests of one connection running at the same time; more wait (the reader stops reading).
+const MAX_IN_FLIGHT: usize = 8;
+/// Frames queued for a client that does not read; past this the connection is closed.
+const MAX_QUEUED_FRAMES: usize = 1024;
+const MAX_IDEMPOTENCY_KEY: usize = 128;
+/// How long a pending approval waits for the person before it counts as declined.
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Errors sent to clients are cut to this many characters; the full chain goes to the log.
+const MAX_CLIENT_ERROR: usize = 300;
 const TICK_INTERVAL: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OPERATOR_SCOPES: &[&str] = &["operator.admin", "operator.read", "operator.write"];
@@ -37,8 +51,15 @@ const METHODS: &[&str] = &[
     "sessions.reset",
     "chat.history",
     "chat.send",
+    "approval.resolve",
 ];
-const EVENTS: &[&str] = &["connect.challenge", "tick", "chat", "agent"];
+const EVENTS: &[&str] = &[
+    "connect.challenge",
+    "tick",
+    "chat",
+    "agent",
+    "approval.request",
+];
 
 pub struct GatewayState {
     pub agent: Arc<Agent>,
@@ -48,6 +69,7 @@ pub struct GatewayState {
     /// Idempotency keys of accepted `chat.send` requests, bounded.
     seen_sends: Mutex<(HashSet<String>, std::collections::VecDeque<String>)>,
     next_conn: AtomicU64,
+    connections: Arc<Semaphore>,
 }
 
 impl GatewayState {
@@ -59,6 +81,7 @@ impl GatewayState {
             chat_completions: config.gateway.http.chat_completions,
             seen_sends: Mutex::new(Default::default()),
             next_conn: AtomicU64::new(1),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         })
     }
 
@@ -95,14 +118,17 @@ impl GatewayState {
 pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/", get(root))
+        .route("/app.js", get(ui_js))
+        .route("/app.css", get(ui_css))
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .with_state(state)
 }
 
-/// Refuse unsafe exposure: a non-loopback bind always requires token auth.
-pub fn check_bind(bind: &str, mode: AuthMode) -> Result<IpAddr> {
+/// Refuse unsafe exposure: a non-loopback bind always requires token auth, and is plain text,
+/// so it also needs `gateway.allowPlaintextLan` (the ISO keeps 127.0.0.1 behind nginx TLS).
+pub fn check_bind(bind: &str, mode: AuthMode, allow_plaintext_lan: bool) -> Result<IpAddr> {
     let ip: IpAddr = bind
         .parse()
         .with_context(|| format!("gateway.bind `{bind}` is not an IP address"))?;
@@ -111,7 +137,48 @@ pub fn check_bind(bind: &str, mode: AuthMode) -> Result<IpAddr> {
             "refusing to bind {bind} with gateway.auth.mode = \"none\"; use token auth or bind 127.0.0.1"
         );
     }
+    if !ip.is_loopback() && !allow_plaintext_lan {
+        bail!(
+            "refusing to bind {bind}: the Gateway speaks plain HTTP and the token would cross the network \
+             unencrypted; keep 127.0.0.1 behind a TLS front (nginx) or set gateway.allowPlaintextLan"
+        );
+    }
     Ok(ip)
+}
+
+/// Host part of a `Host` header or an origin URL, lowercased, without port or brackets.
+fn host_only(value: &str) -> String {
+    let value = value
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(value);
+    let value = value.split('/').next().unwrap_or(value);
+    let host = if let Some(rest) = value.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        value.rsplit_once(':').map(|(h, _)| h).unwrap_or(value)
+    };
+    host.to_ascii_lowercase()
+}
+
+/// A browser page may open the WebSocket only from the Gateway's own origin: another site the user
+/// visits (or a DNS-rebinding page) is refused before any frame. Clients without `Origin` (CLI,
+/// apps) are not browsers and authenticate with the token as before.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let origin = host_only(origin);
+    !origin.is_empty() && origin == host_only(host)
+}
+
+fn client_error(error: &anyhow::Error) -> String {
+    let full = format!("{error:#}");
+    tracing::warn!("request failed: {full}");
+    full.chars().take(MAX_CLIENT_ERROR).collect()
 }
 
 pub async fn serve(state: Arc<GatewayState>, addr: SocketAddr) -> Result<()> {
@@ -152,18 +219,61 @@ fn now_ms() -> u64 {
 
 async fn root(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    match upgrade {
-        Ok(upgrade) => upgrade
-            .max_message_size(MAX_PAYLOAD)
-            .on_upgrade(move |socket| connection(state, socket)),
-        Err(_) => (
-            StatusCode::OK,
-            "OpenClaw Gateway: connect with a WebSocket client.\n",
-        )
-            .into_response(),
+    let Ok(upgrade) = upgrade else {
+        return ui_asset(UI_HTML, "text/html; charset=utf-8");
+    };
+    if !origin_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "origin not allowed\n").into_response();
     }
+    let Ok(permit) = state.connections.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many connections\n").into_response();
+    };
+    upgrade
+        .max_message_size(MAX_PAYLOAD)
+        .max_frame_size(MAX_PAYLOAD)
+        .on_upgrade(move |socket| connection(state, socket, permit))
+}
+
+// ---------- Chat window ----------
+
+const UI_HTML: &str = include_str!("ui/index.html");
+const UI_JS: &str = include_str!("ui/app.js");
+const UI_CSS: &str = include_str!("ui/app.css");
+
+/// Static chat window assets: same-origin only, no inline code, not cached, not framed.
+fn ui_asset(body: &'static str, content_type: &'static str) -> Response {
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+             img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn ui_js() -> Response {
+    ui_asset(UI_JS, "text/javascript; charset=utf-8")
+}
+
+async fn ui_css() -> Response {
+    ui_asset(UI_CSS, "text/css; charset=utf-8")
 }
 
 async fn health() -> Json<Value> {
@@ -182,26 +292,53 @@ fn response(id: &Value, result: Result<Value, Value>) -> Value {
 }
 
 struct Outbound {
-    tx: mpsc::UnboundedSender<Value>,
+    tx: mpsc::Sender<Value>,
     seq: AtomicU64,
+    /// Signalled when the client stopped reading and its queue is full: the connection closes.
+    overflow: Notify,
+    /// Approvals this connection was asked for and has not answered yet.
+    approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
 }
 
 impl Outbound {
     fn event(&self, name: &str, payload: Value) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let _ = self
-            .tx
-            .send(json!({ "type": "event", "event": name, "payload": payload, "seq": seq }));
+        self.send(json!({ "type": "event", "event": name, "payload": payload, "seq": seq }));
     }
     fn send(&self, frame: Value) {
-        let _ = self.tx.send(frame);
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(frame) {
+            self.overflow.notify_one();
+        }
     }
 }
 
-async fn connection(state: Arc<GatewayState>, socket: WebSocket) {
+/// Approver for runs started on this connection: an `approval.request` event, then the answer the
+/// client sends with `approval.resolve`. No answer in time, or the connection closing, is a no.
+fn connection_approver(out: Arc<Outbound>, run_id: String, session_key: String) -> Approver {
+    Arc::new(move |request: ApprovalRequest| {
+        let out = out.clone();
+        let run_id = run_id.clone();
+        let session_key = session_key.clone();
+        Box::pin(async move {
+            let id = uuid::Uuid::new_v4().to_string();
+            let (tx, rx) = oneshot::channel();
+            out.approvals.lock().await.insert(id.clone(), tx);
+            out.event(
+                "approval.request",
+                json!({ "id": id, "runId": run_id, "sessionKey": session_key,
+                        "tool": request.tool, "input": request.input, "summary": request.summary }),
+            );
+            let answer = tokio::time::timeout(APPROVAL_TIMEOUT, rx).await;
+            out.approvals.lock().await.remove(&id);
+            matches!(answer, Ok(Ok(true)))
+        })
+    })
+}
+
+async fn connection(state: Arc<GatewayState>, socket: WebSocket, _permit: OwnedSemaphorePermit) {
     let conn_id = format!("conn-{}", state.next_conn.fetch_add(1, Ordering::Relaxed));
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let (tx, mut rx) = mpsc::channel::<Value>(MAX_QUEUED_FRAMES);
     let writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             if sink
@@ -217,6 +354,8 @@ async fn connection(state: Arc<GatewayState>, socket: WebSocket) {
     let out = Arc::new(Outbound {
         tx,
         seq: AtomicU64::new(0),
+        overflow: Notify::new(),
+        approvals: Mutex::new(HashMap::new()),
     });
 
     let nonce = uuid::Uuid::new_v4().to_string();
@@ -340,7 +479,13 @@ async fn connection(state: Arc<GatewayState>, socket: WebSocket) {
         }
     });
 
-    while let Some(Ok(message)) = stream.next().await {
+    let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    loop {
+        let message = tokio::select! {
+            message = stream.next() => message,
+            _ = out.overflow.notified() => break,
+        };
+        let Some(Ok(message)) = message else { break };
         let text = match message {
             WsMessage::Text(text) => text,
             WsMessage::Close(_) => break,
@@ -370,14 +515,20 @@ async fn connection(state: Arc<GatewayState>, socket: WebSocket) {
         let state = state.clone();
         let out = out.clone();
         let scopes = scopes.clone();
+        let Ok(permit) = in_flight.clone().acquire_owned().await else {
+            break;
+        };
         // Requests complete concurrently; responses may arrive out of order.
         tokio::spawn(async move {
+            let _permit = permit;
             let method = frame["method"].as_str().unwrap_or_default().to_string();
             let result = dispatch(&state, &out, &scopes, &method, &frame["params"]).await;
             out.send(response(&id, result));
         });
     }
     ticker.abort();
+    // Pending approvals of this connection count as declined (their senders are dropped).
+    out.approvals.lock().await.clear();
     drop(out);
     let _ = writer.await;
 }
@@ -405,7 +556,7 @@ async fn dispatch(
     method: &str,
     params: &Value,
 ) -> Result<Value, Value> {
-    let internal = |error: anyhow::Error| error_body("UNAVAILABLE", format!("{error:#}"));
+    let internal = |error: anyhow::Error| error_body("UNAVAILABLE", client_error(&error));
     match method {
         "health" => Ok(json!({ "ok": true, "ts": now_ms() })),
         "status" => {
@@ -444,12 +595,36 @@ async fn dispatch(
                 .ok_or_else(|| error_body("INVALID_REQUEST", "params.message is required"))?
                 .to_string();
             let idempotency = param_str(params, "idempotencyKey")?.to_string();
+            if idempotency.len() > MAX_IDEMPOTENCY_KEY {
+                return Err(error_body(
+                    "INVALID_REQUEST",
+                    format!("params.idempotencyKey is longer than {MAX_IDEMPOTENCY_KEY}"),
+                ));
+            }
             if !state.accept_send(&idempotency).await {
                 return Ok(json!({ "runId": idempotency, "status": "duplicate" }));
             }
             let run_id = idempotency;
             spawn_chat_run(state.clone(), out.clone(), run_id.clone(), key, text);
             Ok(json!({ "runId": run_id, "status": "started" }))
+        }
+        "approval.resolve" => {
+            require_scope(scopes, "operator.write")?;
+            let id = param_str(params, "id")?;
+            let approve = params
+                .get("approve")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| error_body("INVALID_REQUEST", "params.approve must be a boolean"))?;
+            match out.approvals.lock().await.remove(id) {
+                Some(tx) => {
+                    let _ = tx.send(approve);
+                    Ok(json!({ "ok": true }))
+                }
+                None => Err(error_body(
+                    "NOT_FOUND",
+                    "no pending approval with that id on this connection (expired or answered)",
+                )),
+            }
         }
         other => Err(error_body(
             "INVALID_REQUEST",
@@ -466,6 +641,7 @@ fn spawn_chat_run(
     text: String,
 ) {
     tokio::spawn(async move {
+        let approver = connection_approver(out.clone(), run_id.clone(), key.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let forward_out = out.clone();
         let forward_run = run_id.clone();
@@ -474,7 +650,10 @@ fn spawn_chat_run(
             let mut seq = 0u64;
             while let Some(event) = rx.recv().await {
                 let (phase, data) = match &event {
-                    AgentEvent::ToolStart { name, .. } => ("start", json!({ "name": name })),
+                    AgentEvent::ToolStart { name, input } => {
+                        let preview: String = input.to_string().chars().take(200).collect();
+                        ("start", json!({ "name": name, "input": preview }))
+                    }
                     AgentEvent::ToolEnd { name, ok } => ("end", json!({ "name": name, "ok": ok })),
                 };
                 forward_out.event(
@@ -486,7 +665,10 @@ fn spawn_chat_run(
             }
             seq
         });
-        let result = state.agent.run_turn(&key, &text, Some(tx)).await;
+        let result = state
+            .agent
+            .run_turn(&key, &text, Some(tx), Some(approver))
+            .await;
         let seq = forwarder.await.unwrap_or(0);
         match result {
             Ok(outcome) => out.event(
@@ -498,7 +680,7 @@ fn spawn_chat_run(
                 }),
             ),
             Err(error) => {
-                let message: String = format!("{error:#}").chars().take(300).collect();
+                let message = client_error(&error);
                 out.event(
                     "chat",
                     json!({ "runId": run_id, "sessionKey": key, "seq": seq, "state": "error", "errorMessage": message }),
@@ -591,10 +773,10 @@ async fn chat_completions(
         .map(str::to_string)
         .or_else(|| body["user"].as_str().map(|u| format!("http:{u}")))
         .unwrap_or_else(|| format!("http:{}", uuid::Uuid::new_v4()));
-    let outcome = match state.agent.run_turn(&session, &text, None).await {
+    let outcome = match state.agent.run_turn(&session, &text, None, None).await {
         Ok(outcome) => outcome,
         Err(error) => {
-            return http_error(StatusCode::BAD_GATEWAY, "api_error", format!("{error:#}"));
+            return http_error(StatusCode::BAD_GATEWAY, "api_error", client_error(&error));
         }
     };
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());

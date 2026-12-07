@@ -3,6 +3,8 @@
 //! * `apps` manages them through the root broker (`openclaw-apps-broker.socket`): a Unix socket that
 //!   accepts one line per connection from a fixed set (`list`, `status <app>`, `enable <app>`,
 //!   `disable <app>`). Deleting data and reading credentials are not part of that set.
+//! * `system` asks the same broker for the whole-system diagnosis (`doctor`) or its repair
+//!   (`repair`): failed services, disk, memory, time, packages, TLS, permissions, apps.
 //! * Each app with an API gets its own tool once `openclaw-apps` has granted OpenClaw access: a
 //!   root-owned file `<access_dir>/<app>.json` (group `openclaw`, mode 0640) with the app's loopback
 //!   address and the credentials of the account made for OpenClaw. The credentials are added to the
@@ -27,6 +29,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// `enable` pulls images (and builds Engram) on first use.
 const ENABLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const BROKER_TIMEOUT: Duration = Duration::from_secs(120);
+/// `repair` may vacuum the journal, prune images and restart several services.
+const REPAIR_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Last line the broker writes: the exit code of `openclaw-apps`.
 const EXIT_MARKER: &str = "openclaw-apps-exit: ";
 
@@ -117,7 +121,7 @@ fn api_app(tool: &str) -> Option<&'static ApiApp> {
 
 /// Tool names this module handles, whether or not they are available right now.
 pub fn handles(name: &str) -> bool {
-    name == "apps" || api_app(name).is_some()
+    name == "apps" || name == "system" || api_app(name).is_some()
 }
 
 /// Specs of the tools usable right now: `apps` when the broker socket exists, each API tool when
@@ -136,6 +140,22 @@ pub fn specs(ctx: &AppsContext) -> Vec<ToolSpec> {
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "status", "enable", "disable"] },
                     "app": { "type": "string", "enum": APPS }
+                },
+                "required": ["action"]
+            }),
+        });
+        specs.push(ToolSpec {
+            name: "system",
+            description: "Diagnose or repair the whole operating system, not only OpenClaw. `check` reports \
+                failed services, core services (gateway, nginx, TLS, network, DNS), nginx config, certificate, \
+                disk and inode use, memory, time sync, interrupted package installs, apps that should be running, \
+                and file permissions, one line each (ok, warn, fail). `repair` fixes what it can (finishes \
+                package installs, frees disk, restores permissions, renews the certificate, restarts failed \
+                services and apps) and checks again. Run `check` first and explain the result to the user.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["check", "repair"] }
                 },
                 "required": ["action"]
             }),
@@ -173,6 +193,21 @@ fn request_schema(app: &ApiApp) -> Value {
 pub async fn run(name: &str, input: &Value, ctx: &AppsContext) -> Result<String> {
     if name == "apps" {
         return manage(input, ctx).await;
+    }
+    if name == "system" {
+        let (line, timeout) = match input.get("action").and_then(Value::as_str) {
+            Some("check") => ("doctor", BROKER_TIMEOUT),
+            Some("repair") => ("repair", REPAIR_TIMEOUT),
+            Some(other) => bail!("unknown action `{other}` (check, repair)"),
+            None => bail!("missing string argument `action`"),
+        };
+        let (body, code) = broker_exchange(line, timeout, ctx).await?;
+        // Exit 1 is a result (the lines say what is wrong); anything else means the doctor itself failed.
+        return match code {
+            0 => Ok(clip(&body)),
+            1 => Ok(format!("{}\n(exit 1: some checks failed)", clip(&body))),
+            _ => bail!("`{line}` did not run (exit {code}):\n{}", clip(&body)),
+        };
     }
     let app = api_app(name).with_context(|| format!("unknown tool `{name}`"))?;
     request(app, input, ctx).await
@@ -212,6 +247,29 @@ fn broker_line(input: &Value) -> Result<(String, Duration)> {
 
 async fn manage(input: &Value, ctx: &AppsContext) -> Result<String> {
     let (line, timeout) = broker_line(input)?;
+    let (body, code) = broker_exchange(&line, timeout, ctx).await?;
+    if code != 0 {
+        bail!("`{line}` failed (exit {code}):\n{}", clip(&body));
+    }
+    Ok(clip(&body))
+}
+
+/// The system diagnosis through the broker: its lines and exit code (1 when a check failed).
+pub async fn system_check(ctx: &AppsContext) -> Result<(String, i32)> {
+    broker_exchange("doctor", BROKER_TIMEOUT, ctx).await
+}
+
+/// The system repair through the broker (the broker runs it as root).
+pub async fn system_repair(ctx: &AppsContext) -> Result<(String, i32)> {
+    broker_exchange("repair", REPAIR_TIMEOUT, ctx).await
+}
+
+/// One line to the broker; its output and the exit code of the command it ran.
+async fn broker_exchange(
+    line: &str,
+    timeout: Duration,
+    ctx: &AppsContext,
+) -> Result<(String, i32)> {
     let exchange = async {
         let mut stream = tokio::net::UnixStream::connect(&ctx.broker_socket)
             .await
@@ -238,10 +296,11 @@ async fn manage(input: &Value, ctx: &AppsContext) -> Result<String> {
         }
         _ => bail!("the apps broker ended without a result:\n{}", clip(&text)),
     };
-    if code.trim() != "0" {
-        bail!("`{line}` failed (exit {}):\n{}", code.trim(), clip(body));
-    }
-    Ok(clip(body))
+    let code: i32 = code
+        .trim()
+        .parse()
+        .with_context(|| format!("the apps broker sent a bad exit code `{}`", code.trim()))?;
+    Ok((body.to_string(), code))
 }
 
 /// A path the app's tool may call: one of its prefixes, no traversal, no query or fragment, printable ASCII.
@@ -558,5 +617,38 @@ mod tests {
         assert!(failed.contains("exit 1") && failed.contains("no such app"));
         assert!(manage(&json!({"action": "list"}), &ctx).await.is_err());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn system_tool_sends_doctor_and_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path());
+        let listener = tokio::net::UnixListener::bind(&ctx.broker_socket).unwrap();
+        let names: Vec<_> = specs(&ctx).iter().map(|s| s.name).collect();
+        assert_eq!(names, ["apps", "system"]);
+        let server = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            for reply in [
+                "fail disk /: 97% used\nopenclaw-apps-exit: 1\n",
+                "fixed disk: journal vacuumed\nopenclaw-apps-exit: 0\n",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut line = Vec::new();
+                stream.read_to_end(&mut line).await.unwrap();
+                lines.push(String::from_utf8(line).unwrap());
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            lines
+        });
+        let check = run("system", &json!({"action": "check"}), &ctx)
+            .await
+            .unwrap();
+        assert!(check.contains("97% used") && check.contains("exit 1"));
+        let repair = run("system", &json!({"action": "repair"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(repair, "fixed disk: journal vacuumed");
+        assert!(run("system", &json!({"action": "rm"}), &ctx).await.is_err());
+        assert_eq!(server.await.unwrap(), ["doctor\n", "repair\n"]);
     }
 }

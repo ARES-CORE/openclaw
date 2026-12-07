@@ -64,6 +64,13 @@ async fn spawn(router: Router) -> SocketAddr {
 }
 
 async fn setup(kind: ProviderKind) -> (tempfile::TempDir, Arc<Agent>, Config) {
+    setup_with(kind, |_| {}).await
+}
+
+async fn setup_with(
+    kind: ProviderKind,
+    adjust: impl FnOnce(&mut Config),
+) -> (tempfile::TempDir, Arc<Agent>, Config) {
     let model_addr = spawn(
         Router::new()
             .route("/v1/messages", post(fake_anthropic))
@@ -90,6 +97,11 @@ async fn setup(kind: ProviderKind) -> (tempfile::TempDir, Arc<Agent>, Config) {
     unsafe { std::env::set_var("OPENCLAW_TEST_FAKE_KEY", "test-key") };
     config.agent.model = "fake/model-1".into();
     config.gateway.http.chat_completions = true;
+    // The test binary is not `openclaw`, so it cannot be the exec sandbox launcher (tests/sandbox.rs
+    // covers the sandbox with the real binary); these tests also run tools without a person to ask.
+    config.tools.sandbox_exec = false;
+    config.tools.auto_approve = true;
+    adjust(&mut config);
     let store = Store::open(&paths.database).unwrap();
     let agent = Arc::new(Agent::new(config.clone(), &paths, store, None).unwrap());
     (dir, agent, config)
@@ -99,7 +111,7 @@ async fn setup(kind: ProviderKind) -> (tempfile::TempDir, Arc<Agent>, Config) {
 async fn anthropic_tool_loop_writes_file_and_persists_transcript() {
     let (dir, agent, _) = setup(ProviderKind::Anthropic).await;
     let outcome = agent
-        .run_turn("main", "write hola to out.txt", None)
+        .run_turn("main", "write hola to out.txt", None, None)
         .await
         .unwrap();
     assert_eq!(outcome.text, "done: file written");
@@ -116,7 +128,7 @@ async fn anthropic_tool_loop_writes_file_and_persists_transcript() {
 #[tokio::test]
 async fn openai_tool_loop_runs_exec() {
     let (_dir, agent, _) = setup(ProviderKind::Openai).await;
-    let outcome = agent.run_turn("s1", "run echo", None).await.unwrap();
+    let outcome = agent.run_turn("s1", "run echo", None, None).await.unwrap();
     assert!(outcome.text.contains("from-exec"), "{}", outcome.text);
     assert!(outcome.text.contains("exit code: 0"));
 }
@@ -257,7 +269,144 @@ async fn gateway_http_chat_completions_requires_bearer() {
 
 #[test]
 fn bind_policy_refuses_public_without_auth() {
-    assert!(gateway::check_bind("0.0.0.0", AuthMode::None).is_err());
-    assert!(gateway::check_bind("0.0.0.0", AuthMode::Token).is_ok());
-    assert!(gateway::check_bind("127.0.0.1", AuthMode::None).is_ok());
+    assert!(gateway::check_bind("0.0.0.0", AuthMode::None, true).is_err());
+    assert!(gateway::check_bind("0.0.0.0", AuthMode::Token, false).is_err());
+    assert!(gateway::check_bind("0.0.0.0", AuthMode::Token, true).is_ok());
+    assert!(gateway::check_bind("127.0.0.1", AuthMode::None, false).is_ok());
+}
+
+async fn next_json<S>(ws: &mut S) -> Value
+where
+    S: futures_util::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn gateway_refuses_foreign_origin_and_serves_the_chat_window() {
+    let (_dir, agent, config) = setup(ProviderKind::Anthropic).await;
+    let state = GatewayState::new(agent, &config, Some("x".repeat(40)));
+    let addr = spawn(gateway::router(state)).await;
+
+    // A page on another site cannot open the control socket in the user's browser.
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{addr}/").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Origin", "https://evil.example".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(request).await.is_err());
+    let mut same = format!("ws://{addr}/").into_client_request().unwrap();
+    same.headers_mut()
+        .insert("Origin", format!("http://{addr}").parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(same).await.is_ok());
+
+    let client = reqwest::Client::new();
+    for (path, kind) in [
+        ("/", "text/html"),
+        ("/app.js", "text/javascript"),
+        ("/app.css", "text/css"),
+    ] {
+        let page = client
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 200, "{path}");
+        let headers = page.headers();
+        assert!(
+            headers["content-type"].to_str().unwrap().starts_with(kind),
+            "{path}"
+        );
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("script-src 'self'") && csp.contains("frame-ancestors 'none'"));
+        assert_eq!(headers["x-frame-options"], "DENY");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        let body = page.text().await.unwrap();
+        if path == "/" {
+            assert!(body.contains("/app.js") && !body.contains("<script>"));
+        }
+        if path == "/app.js" {
+            assert!(!body.contains("innerHTML"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateway_asks_before_a_change_and_respects_the_answer() {
+    let (dir, agent, config) = setup_with(ProviderKind::Anthropic, |config| {
+        config.tools.require_approval = vec!["write".into()];
+    })
+    .await;
+    let workspace = dir.path().join("workspace");
+    let state = GatewayState::new(agent, &config, Some("y".repeat(40)));
+    let addr = spawn(gateway::router(state)).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .unwrap();
+    let _challenge = ws.next().await.unwrap().unwrap();
+    ws.send(WsMessage::text(
+        json!({"type":"req","id":"1","method":"connect","params":{
+        "minProtocol":4,"maxProtocol":4,"role":"operator","auth":{"token":"y".repeat(40)}}})
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(next_json(&mut ws).await["ok"], true);
+
+    for (round, approve) in [(1, false), (2, true)] {
+        ws.send(WsMessage::text(
+            json!({"type":"req","id":format!("send-{round}"),"method":"chat.send","params":{
+            "sessionKey":format!("approval-{round}"),"message":"go","idempotencyKey":format!("run-a{round}")}})
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let request = loop {
+            let frame = next_json(&mut ws).await;
+            if frame["event"] == "approval.request" {
+                break frame["payload"].clone();
+            }
+            assert_ne!(
+                frame["event"], "chat",
+                "the run ended without asking: {frame}"
+            );
+        };
+        assert_eq!(request["tool"], "write");
+        assert_eq!(request["runId"], format!("run-a{round}"));
+        assert!(
+            !workspace.join("out.txt").exists(),
+            "written before the answer"
+        );
+        ws.send(WsMessage::text(
+            json!({"type":"req","id":format!("ok-{round}"),"method":"approval.resolve",
+            "params":{"id":request["id"],"approve":approve}})
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            let frame = next_json(&mut ws).await;
+            if frame["event"] == "chat" {
+                assert_eq!(frame["payload"]["state"], "final");
+                break;
+            }
+        }
+        assert_eq!(workspace.join("out.txt").exists(), approve, "round {round}");
+    }
+
+    // An unknown approval id is an error, not a silent yes.
+    ws.send(WsMessage::text(
+        json!({"type":"req","id":"z","method":"approval.resolve","params":{"id":"nope","approve":true}})
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+    let unknown = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["id"] == "z" {
+            break frame;
+        }
+    };
+    assert_eq!(unknown["ok"], false);
 }

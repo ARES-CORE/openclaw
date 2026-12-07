@@ -15,6 +15,10 @@ valid_pair() {
   key_pub=$(openssl pkey -in "$dir/key.pem" -pubout 2>/dev/null) || return 1
   [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ]
 }
+if [ "${1:-}" = --check ]; then
+  valid_pair
+  exit
+fi
 if [ "${1:-}" = --fingerprint ]; then
   valid_pair || { echo "sin certificado válido todavía" >&2; exit 1; }
   fingerprint

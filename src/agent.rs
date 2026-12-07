@@ -2,6 +2,7 @@
 //! executes tool calls, and persists every step. Runs on the same session are
 //! serialized in arrival order so transcripts never interleave.
 
+use crate::approval::{self, ApprovalRequest, Approver};
 use crate::config::{Config, Paths};
 use crate::message::{Block, Message, Role, Usage};
 use crate::provider::{CompletionRequest, Provider};
@@ -12,11 +13,17 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 
-const BASE_SYSTEM_PROMPT: &str = "You are OpenClaw, a personal assistant that does real work on the user's computer. \
-Use the tools to inspect and change files and run commands; prefer doing the task over describing it. \
-Be concise. When a tool fails, read the error and adjust instead of repeating the same call.";
+const BASE_SYSTEM_PROMPT: &str = "You are OpenClaw, the assistant built into the user's computer. You do real work \
+on it with your tools: files, shell commands, the system apps (database, invoicing, memory, office) and the \
+system's health (`system` checks and repairs). Answer in the user's language.\n\
+Guide the user: say briefly what you are going to do and why, do it, then report what changed and how you \
+checked it. When the request is ambiguous or a choice is theirs (which app, which data, anything that cannot \
+be undone), ask before acting. Actions that change the system (shell commands, starting or stopping apps, \
+repairs) wait for the user's approval in the chat window; if one is declined, ask what they want instead. \
+Never invent results: report only what a tool returned. When a tool fails, read the error and adjust \
+instead of repeating the same call.";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -40,6 +47,8 @@ pub struct Agent {
     store: Store,
     tool_ctx: ToolContext,
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Runs talking to the model at the same time (`agent.maxConcurrentRuns`).
+    runs: Arc<Semaphore>,
 }
 
 impl Agent {
@@ -55,12 +64,14 @@ impl Agent {
         std::fs::create_dir_all(&workspace)
             .with_context(|| format!("cannot create workspace {}", workspace.display()))?;
         let tool_ctx = ToolContext::from_config(&config, workspace);
+        let runs = Arc::new(Semaphore::new(config.agent.max_concurrent_runs.max(1)));
         Ok(Self {
             config,
             provider,
             store,
             tool_ctx,
             session_locks: Mutex::new(HashMap::new()),
+            runs,
         })
     }
 
@@ -95,17 +106,41 @@ impl Agent {
             .clone()
     }
 
-    /// Run one user turn to completion. Tool progress goes to `events` when given.
+    /// Run one user turn to completion. Tool progress goes to `events` when given; actions that
+    /// need the user's go-ahead are asked through `approver` (refused when there is none).
     pub async fn run_turn(
         &self,
         session_key: &str,
         user_text: &str,
         events: Option<mpsc::UnboundedSender<AgentEvent>>,
+        approver: Option<Approver>,
     ) -> Result<TurnOutcome> {
         crate::store::validate_session_key(session_key)?;
         let lock = self.session_lock(session_key).await;
-        let _guard = lock.lock().await;
+        let result = {
+            let _guard = lock.lock().await;
+            let _permit = self
+                .runs
+                .acquire()
+                .await
+                .context("agent is shutting down")?;
+            self.turn(session_key, user_text, events, approver).await
+        };
+        // Forget the session's lock once nobody else holds or waits for it.
+        let mut locks = self.session_locks.lock().await;
+        if Arc::strong_count(&lock) == 2 {
+            locks.remove(session_key);
+        }
+        result
+    }
 
+    async fn turn(
+        &self,
+        session_key: &str,
+        user_text: &str,
+        events: Option<mpsc::UnboundedSender<AgentEvent>>,
+        approver: Option<Approver>,
+    ) -> Result<TurnOutcome> {
         let mut history = self.store.history(session_key).await?;
         let user = Message::user_text(user_text);
         self.store.append(session_key, vec![user.clone()]).await?;
@@ -154,7 +189,24 @@ impl Agent {
                         input: input.clone(),
                     });
                 }
-                let outcome = tools::run(&name, &input, &self.tool_ctx).await;
+                let outcome = match approval::needs_approval(&name, &input, &self.config.tools) {
+                    None => tools::run(&name, &input, &self.tool_ctx).await,
+                    Some(summary) => match &approver {
+                        None => Err(anyhow::anyhow!(approval::NO_APPROVER)),
+                        Some(approve) => {
+                            let request = ApprovalRequest {
+                                tool: name.clone(),
+                                input: input.clone(),
+                                summary,
+                            };
+                            if approve(request).await {
+                                tools::run(&name, &input, &self.tool_ctx).await
+                            } else {
+                                Err(anyhow::anyhow!(approval::DECLINED))
+                            }
+                        }
+                    },
+                };
                 let ok = outcome.is_ok();
                 if let Some(tx) = &events {
                     let _ = tx.send(AgentEvent::ToolEnd {
