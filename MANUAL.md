@@ -46,6 +46,8 @@ openclaw chat [-s sesion]               # interactivo, Ctrl-D para salir
 openclaw sessions list | history <clave> | reset <clave>
 openclaw gateway run [--port N] [--bind IP]
 openclaw gateway token
+openclaw tools list                     # herramientas que el agente puede usar ahora
+openclaw tools call <nombre> --input '<json>'   # una llamada directa, con las mismas reglas que el agente
 ```
 
 Registro: `OPENCLAW_LOG=debug openclaw gateway run`.
@@ -291,6 +293,8 @@ sudo openclaw-apps status supabase
 sudo openclaw-apps logs engram
 sudo openclaw-apps disable invoiceninja   # para, conserva los datos
 sudo openclaw-apps purge invoiceninja     # para y BORRA los datos (pide escribir el nombre)
+sudo openclaw-apps grant supabase         # (re)da a OpenClaw su acceso a la API; enable ya lo hace
+sudo openclaw-apps revoke supabase        # se lo quita (disable y purge también)
 ```
 
 - `enable` copia la plantilla a `/var/lib/openclaw-apps/<app>` (700), genera los secretos una sola vez en `.env`
@@ -305,7 +309,9 @@ sudo openclaw-apps purge invoiceninja     # para y BORRA los datos (pide escribi
   cifradas. Copia de seguridad: `/var/lib/openclaw-apps/`.
 - La primera activación necesita internet (imágenes y, en Engram, la compilación desde el fork: varios minutos).
 - Usar las apps tras instalar a disco: en el sistema live las imágenes y los datos viven en RAM.
-- Accesos: Engram → la primera cuenta registrada queda como administradora (registro por invitación después);
+- Accesos: Engram → `enable` reclama la cuenta administradora `admin@openclaw.local` con contraseña generada
+  (`credentials`), para crear la clave de OpenClaw; si alguien registró antes otra cuenta, esa queda como
+  administradora (registro por invitación después);
   Invoice Ninja → usuario y contraseña generados; Supabase → Studio con usuario y contraseña generados, claves
   `ANON_KEY` y `SERVICE_ROLE_KEY`; Univer → sin cuentas, guarda en el navegador.
 - Supabase sin servidor de correo: el registro de usuarios se confirma solo y el registro por teléfono está apagado.
@@ -313,6 +319,51 @@ sudo openclaw-apps purge invoiceninja     # para y BORRA los datos (pide escribi
 - RAM medida en reposo (2026-12-06, `docker stats`): Invoice Ninja ~1,1 GB; Supabase ~0,9 GB sin contar
   funciones edge ni el pooler; Univer unos MB (solo nginx). Engram no se midió: añade Postgres, Qdrant y Ollama
   con el modelo `nomic-embed-text`.
+
+### OpenClaw dispone de las apps
+
+El agente (servicio `openclaw-gateway`, usuario `openclaw`, sin sudo) gestiona y usa las apps con herramientas
+propias. Las ve solo cuando existen: `openclaw tools list`.
+
+| Herramienta | Qué hace | Cuándo aparece |
+|---|---|---|
+| `apps` | `list`, `status`, `enable`, `disable` de cualquier app | si existe `/run/openclaw-apps.sock` |
+| `supabase` | API de Supabase con la clave `service_role`: `/rest/v1/`, `/pg/` (SQL: `POST /pg/query {"query": ...}`), `/storage/v1/`, `/auth/v1/`, `/functions/v1/`, `/graphql/v1` | tras `enable supabase` |
+| `invoiceninja` | API v5 (`/api/v1/`: clientes, facturas, productos, pagos...) con un token propio `openclaw` | tras `enable invoiceninja` |
+| `engram` | API de Engram (`/api/`: notas, búsqueda, bóvedas) con una clave de API propia `openclaw` | tras `enable engram` |
+
+Univer no tiene API de servidor (los documentos viven en el navegador): OpenClaw solo la activa o la para.
+
+Modelo de seguridad:
+
+- **Gestión sin root:** `openclaw-apps-broker.socket` (root, grupo `openclaw`, 0660) entrega cada conexión a una
+  instancia de `openclaw-apps-broker@.service` (root). Lee una sola línea y acepta solo `list` o
+  `status|enable|disable <app conocida>`; todo lo demás (`purge`, `credentials`, `logs`, `grant`, argumentos
+  extra) se rechaza y queda en el journal (`journalctl -t openclaw-apps-broker`). OpenClaw no puede borrar datos ni
+  leer secretos. `openclaw-apps` serializa los cambios con un bloqueo (`/var/lib/openclaw-apps/.lock`).
+- **Credencial por app:** `enable` (o `grant`) crea una credencial propia para OpenClaw (token `openclaw` en
+  Invoice Ninja, clave de API `openclaw` en Engram; en Supabase la `service_role`), la guarda en el `.env` de la app
+  (`OPENCLAW_API_TOKEN`, `OPENCLAW_API_KEY`) y escribe `/var/lib/openclaw-access/<app>.json`: URL de loopback y
+  cabeceras, root:openclaw 0640, de forma atómica y con fsync. Un `grant` repetido reutiliza la credencial si sigue
+  valiendo. `disable`, `purge` y `revoke` borran el archivo: la herramienta desaparece.
+- **Alcance de cada herramienta:** solo `http://127.0.0.1:<puerto>` de su app (lo exige al leer el archivo), sin
+  proxy y sin seguir redirecciones (las cabeceras no salen del equipo). La ruta debe empezar por un prefijo de la
+  API y no puede llevar `..`, `//`, `?`, `#`, `%`, espacios ni caracteres no ASCII; los parámetros van en `query`.
+  Solo pasan las cabeceras de la lista de cada app (en Supabase `prefer`, `range`, `accept-profile`,
+  `content-profile`, `accept`): el agente no puede cambiar la credencial. Respuestas recortadas a 64 KB;
+  un estado HTTP de error se devuelve como fallo con su cuerpo.
+- **Límites:** `deny` de la configuración también aplica (`"tools": {"deny": ["supabase"]}`); rutas y socket
+  configurables con `tools.appsAccessDir` y `tools.appsBrokerSocket`. `openclaw doctor` muestra el broker y los
+  accesos.
+
+Ejemplos (los mismos que usa el agente):
+
+```bash
+openclaw tools call apps --input '{"action":"enable","app":"supabase"}'
+openclaw tools call supabase --input '{"method":"POST","path":"/pg/query","body":{"query":"select now()"}}'
+openclaw tools call supabase --input '{"method":"GET","path":"/rest/v1/clientes","query":{"select":"*"}}'
+openclaw tools call invoiceninja --input '{"method":"POST","path":"/api/v1/clients","body":{"name":"ACME"}}'
+```
 
 ### Probar
 
@@ -324,12 +375,22 @@ Arranca cada app como lo hace el sistema (`openclaw-apps init` + `docker compose
 sitios nginx del sistema (en un contenedor `nginx` con red del host) y comprueba por HTTPS, verificando el
 certificado: web, login correcto e incorrecto, API con y sin clave, Studio con y sin clave, health; que la app solo
 se publica en 127.0.0.1; que `http://` se redirige; y en Supabase, que Postgres rechaza la conexión sin TLS y acepta
-`verify-ca`. Luego la borra con sus datos. Las claves se pasan a `curl` por un archivo de configuración y a `psql`
+`verify-ca`. Después prueba el acceso de OpenClaw con el binario `openclaw` (`OPENCLAW_BIN` o el más reciente
+de `target/`): `grant` escribe el archivo de acceso (640), la herramienta aparece en `openclaw tools list` y hace
+trabajo real (Supabase: tabla creada por `/pg/query`, fila insertada y leída por `/rest/v1/`; Invoice Ninja:
+cliente y factura creados y listados), rechaza rutas fuera de la API, `..` y cabeceras no permitidas, un segundo
+`grant` reutiliza el token y `revoke` quita el acceso. Luego la borra con sus datos. Las claves se pasan a `curl` por un archivo de configuración y a `psql`
 por el entorno, nunca por argumentos. Necesita libres los puertos 4000, 8000, 8080 y 8090.
 
 `EXTRA_COMPOSE=<archivo>` añade un override a cada app (solo para entornos de prueba: CA de un proxy que
 intercepta TLS, límites de descriptores del host). Probado el 2026-12-07: Univer, Invoice Ninja y Supabase en
-verde; Engram no se pudo compilar en el entorno de prueba (sin acceso a los repositorios de paquetes de su imagen).
+verde, también el acceso de OpenClaw; Engram no se pudo compilar en el entorno de prueba (sin acceso a los
+repositorios de paquetes de su imagen), así que su `grant` (registro del administrador y `POST /api/api-keys`,
+escrito según el código del fork) queda verificado solo por el job `apps` del CI.
+
+El broker se probó con `systemd-socket-activate --inetd -a` (mismo modelo que `Accept=yes`): `openclaw tools call
+apps` lista las apps a través del socket, una app desconocida se rechaza en el cliente y `purge` enviado a mano se
+rechaza en el broker.
 
 ### CI
 
@@ -343,7 +404,11 @@ verde; Engram no se pudo compilar en el entorno de prueba (sin acceso a los repo
 
 ### Reversa
 
-`sudo openclaw-apps purge <app>` por app. Para quitar la capa entera del ISO: borrar `iso/apps`, `iso/test-apps.sh`,
-`openclaw-apps`, `openclaw-app@.service` y los paquetes `docker.io docker-compose-v2 git openssl` de `iso/build.sh`.
+`sudo openclaw-apps purge <app>` por app. Quitar a OpenClaw el acceso a una app sin pararla:
+`sudo openclaw-apps revoke <app>`; quitarle la gestión: `sudo systemctl disable --now openclaw-apps-broker.socket`
+(la herramienta `apps` desaparece). Para quitar la capa entera del ISO: borrar `iso/apps`, `iso/test-apps.sh`,
+`openclaw-apps`, `openclaw-apps-broker`, `openclaw-app@.service`, `openclaw-apps-broker.socket` y
+`openclaw-apps-broker@.service`, `src/apps.rs` y su registro en `src/tools.rs`, y los paquetes
+`docker.io docker-compose-v2 git openssl curl jq` de `iso/build.sh`.
 Para volver a HTTP sin TLS (no recomendado): revertir el commit que añade `openclaw-app-*` y los puertos
 `127.0.0.1:*` en los compose.

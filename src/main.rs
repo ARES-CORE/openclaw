@@ -59,6 +59,24 @@ enum Command {
     },
     /// Check the install and explain how to fix problems.
     Doctor,
+    /// List or run the agent's tools directly (no model involved).
+    Tools {
+        #[command(subcommand)]
+        command: ToolsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolsCommand {
+    /// Print the tools the agent can use right now.
+    List,
+    /// Run one tool and print its result; exits 1 when the tool fails.
+    Call {
+        name: String,
+        /// Tool input as a JSON object.
+        #[arg(long, default_value = "{}")]
+        input: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -268,6 +286,33 @@ async fn run(cli: Cli, paths: Paths) -> Result<i32> {
                 }
             }
         },
+        Command::Tools { command } => {
+            let cfg = Config::load(&paths)?;
+            let workspace = cfg.workspace(&paths);
+            let ctx = openclaw::tools::ToolContext::from_config(&cfg, workspace);
+            match command {
+                ToolsCommand::List => {
+                    for spec in openclaw::tools::specs(&ctx) {
+                        println!("{}", spec.name);
+                    }
+                }
+                ToolsCommand::Call { name, input } => {
+                    let input: serde_json::Value =
+                        serde_json::from_str(&input).context("--input must be a JSON object")?;
+                    // `run` applies the agent's rules: denied and unknown tools are refused.
+                    std::fs::create_dir_all(&ctx.workspace).with_context(|| {
+                        format!("cannot create workspace {}", ctx.workspace.display())
+                    })?;
+                    match openclaw::tools::run(&name, &input, &ctx).await {
+                        Ok(output) => println!("{output}"),
+                        Err(error) => {
+                            eprintln!("error: {error:#}");
+                            return Ok(1);
+                        }
+                    }
+                }
+            }
+        }
         Command::Doctor => {
             let checks = openclaw::doctor::run(&paths).await;
             let mut failed = 0;

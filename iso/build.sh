@@ -105,7 +105,7 @@ packages=(
   iproute2 iputils-ping ca-certificates sudo less nano
   zstd util-linux gdisk dosfstools e2fsprogs squashfs-tools parted
   grub-pc-bin grub-efi-amd64-bin grub2-common grub-common
-  docker.io docker-compose-v2 git openssl nginx
+  docker.io docker-compose-v2 git openssl nginx curl jq
   plymouth plymouth-label fonts-dejavu-core
 )
 [ "$WITH_FIRMWARE" = 1 ] && packages+=(linux-firmware)
@@ -122,7 +122,7 @@ install -d -m 0755 "$rootfs/usr/share/doc/openclaw"
 install -m 0644 "$repo_root/MANUAL.md" "$repo_root/LICENSE" "$rootfs/usr/share/doc/openclaw/"
 in_root useradd --system --home-dir /var/lib/openclaw --no-create-home --shell /usr/sbin/nologin openclaw
 in_root systemctl enable openclaw-gateway.service systemd-networkd.service systemd-resolved.service \
-  openclaw-tls.service nginx.service
+  openclaw-tls.service nginx.service openclaw-apps-broker.socket
 # nginx serves only the TLS fronts (Gateway always, each optional app once enabled);
 # the distribution's default site (port 80) is dropped.
 rm -f "$rootfs/etc/nginx/sites-enabled/default"

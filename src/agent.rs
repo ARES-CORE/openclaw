@@ -12,7 +12,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 
 const BASE_SYSTEM_PROMPT: &str = "You are OpenClaw, a personal assistant that does real work on the user's computer. \
@@ -55,12 +54,7 @@ impl Agent {
         let workspace = config.workspace(paths);
         std::fs::create_dir_all(&workspace)
             .with_context(|| format!("cannot create workspace {}", workspace.display()))?;
-        let tool_ctx = ToolContext {
-            workspace,
-            confine: config.tools.confine_to_workspace,
-            exec_timeout: Duration::from_secs(config.tools.exec_timeout_secs.max(1)),
-            deny: config.tools.deny.clone(),
-        };
+        let tool_ctx = ToolContext::from_config(&config, workspace);
         Ok(Self {
             config,
             provider,
@@ -118,7 +112,7 @@ impl Agent {
         history.push(user);
 
         let system = self.system_prompt();
-        let specs = tools::specs(&self.tool_ctx.deny);
+        let specs = tools::specs(&self.tool_ctx);
         let mut usage = Usage::default();
         let mut tool_calls = 0;
         let max_turns = self.config.agent.max_turns.max(1);

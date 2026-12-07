@@ -145,3 +145,13 @@
   loopback, la redirección de `http://` y el rechazo sin TLS. Si una app lee una variable de entorno, se mira en
   su código cómo la usa.
 
+## 24. Apps "del sistema" que el agente no podía usar
+- **Error:** las apps se instalaban en el sistema, pero OpenClaw no tenía forma de activarlas ni de usar sus APIs:
+  el servicio corre como `openclaw` con `NoNewPrivileges` (sudo nunca funcionaría) y las credenciales estaban en
+  `.env` de root.
+- **Causa raíz:** se diseñó la capa de apps para un administrador humano y no se definió el consumidor real.
+- **Regla:** cada capacidad del sistema se expone al agente con privilegio mínimo y verificable: un broker root por
+  socket con un conjunto cerrado de órdenes (nada destructivo, nada que muestre secretos), una credencial propia por
+  app en un archivo root:grupo 0640, y herramientas que solo llegan a loopback, a prefijos de la API y con cabeceras
+  permitidas. Se prueba con el binario real contra la app real (fila escrita y leída, factura creada), no solo con
+  tests unitarios. Al comprobar una respuesta JSON no se asume su formato (Invoice Ninja la devuelve indentada).

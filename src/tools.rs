@@ -1,7 +1,9 @@
-//! Built-in agent tools: `read`, `write`, `edit`, `ls`, and `exec`.
+//! Built-in agent tools: `read`, `write`, `edit`, `ls`, and `exec`, plus the system app tools
+//! (`apps`, `supabase`, `invoiceninja`, `engram`; see `crate::apps`).
 //! File tools resolve paths against the workspace and, when confinement is on,
 //! refuse any path whose real location escapes it (symlinks included).
 
+use crate::apps::{self, AppsContext};
 use crate::message::ToolSpec;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -19,12 +21,27 @@ pub struct ToolContext {
     pub confine: bool,
     pub exec_timeout: Duration,
     pub deny: Vec<String>,
+    pub apps: AppsContext,
 }
 
-pub fn specs(deny: &[String]) -> Vec<ToolSpec> {
+impl ToolContext {
+    pub fn from_config(config: &crate::config::Config, workspace: PathBuf) -> Self {
+        Self {
+            workspace,
+            confine: config.tools.confine_to_workspace,
+            exec_timeout: Duration::from_secs(config.tools.exec_timeout_secs.max(1)),
+            deny: config.tools.deny.clone(),
+            apps: AppsContext::from_config(&config.tools),
+        }
+    }
+}
+
+/// Tools offered to the model: the built-ins plus the app tools available right now, minus `deny`.
+pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
     all_specs()
         .into_iter()
-        .filter(|spec| !deny.iter().any(|name| name == spec.name))
+        .chain(apps::specs(&ctx.apps))
+        .filter(|spec| !ctx.deny.iter().any(|name| name == spec.name))
         .collect()
 }
 
@@ -99,6 +116,7 @@ pub async fn run(name: &str, input: &Value, ctx: &ToolContext) -> Result<String>
         "edit" => edit(input, ctx).await,
         "ls" => list(input, ctx).await,
         "exec" => exec(input, ctx).await,
+        other if apps::handles(other) => apps::run(other, input, &ctx.apps).await,
         other => bail!("unknown tool `{other}`"),
     }
 }
@@ -336,6 +354,10 @@ mod tests {
             confine: true,
             exec_timeout: Duration::from_secs(5),
             deny: vec![],
+            apps: AppsContext {
+                access_dir: dir.join("no-access"),
+                broker_socket: dir.join("no-broker.sock"),
+            },
         }
     }
 
@@ -436,7 +458,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = ctx(dir.path());
         ctx.deny = vec!["exec".into()];
-        assert!(specs(&ctx.deny).iter().all(|s| s.name != "exec"));
+        assert!(specs(&ctx).iter().all(|s| s.name != "exec"));
         assert!(
             run("exec", &json!({"command": "true"}), &ctx)
                 .await

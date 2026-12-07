@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenClaw app management request
+Documentation=file:///usr/share/doc/openclaw/MANUAL.md
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/openclaw-apps-broker
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=3600

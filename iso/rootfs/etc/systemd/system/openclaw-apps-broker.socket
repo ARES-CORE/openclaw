@@ -1,0 +1,15 @@
+[Unit]
+Description=OpenClaw app management socket (list, status, enable, disable)
+Documentation=file:///usr/share/doc/openclaw/MANUAL.md
+
+[Socket]
+ListenStream=/run/openclaw-apps.sock
+SocketUser=root
+SocketGroup=openclaw
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+MaxConnectionsPerSource=4
+
+[Install]
+WantedBy=sockets.target

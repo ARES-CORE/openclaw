@@ -1,6 +1,7 @@
 //! OpenClaw core in Rust: config, providers, tools, session store, agent loop, and Gateway.
 
 pub mod agent;
+pub mod apps;
 pub mod config;
 pub mod doctor;
 pub mod gateway;

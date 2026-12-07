@@ -144,5 +144,14 @@ jobs:
           docker compose -f iso/apps/supabase/docker-compose.yml --env-file iso/apps/supabase/.env config --quiet
           rm iso/apps/supabase/.env
 
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Build the openclaw binary (its app tools are tested against the running apps)
+        run: cargo build --locked
+
       - name: Start every app and check it answers
-        run: sudo -E env "PATH=$PATH" iso/test-apps.sh univer invoiceninja supabase engram
+        run: sudo -E env "PATH=$PATH" OPENCLAW_BIN="$PWD/target/debug/openclaw" iso/test-apps.sh univer invoiceninja supabase engram

@@ -8,7 +8,12 @@
 #   sudo iso/test-apps.sh                  all apps
 #   sudo iso/test-apps.sh univer engram    some apps
 #
+# Then OpenClaw's own access: openclaw-apps grant writes the access file, and the openclaw binary's app tools
+# (`openclaw tools call`) do real work through it (SQL and REST rows in Supabase, a client and an invoice in
+# Invoice Ninja) and are refused outside the app's API.
+#
 # EXTRA_COMPOSE=<file> adds a compose override to every app (for registry mirrors in restricted networks).
+# OPENCLAW_BIN=<path> is the openclaw binary to test (default: the newest of target/release and target/debug).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 apps=("$@")
@@ -16,6 +21,17 @@ apps=("$@")
 
 work=$(mktemp -d)
 export OPENCLAW_APPS_TEMPLATES=$work/templates OPENCLAW_APPS_STATE=$work/state OPENCLAW_TLS_DIR=$work/tls
+export OPENCLAW_ACCESS_DIR=$work/access OPENCLAW_ACCESS_GROUP=root
+# Default: the most recently built of target/release and target/debug.
+openclaw_bin=${OPENCLAW_BIN:-}
+if [ -z "$openclaw_bin" ]; then
+  for candidate in "$here"/../target/{release,debug}/openclaw; do
+    if [ -x "$candidate" ] && { [ -z "$openclaw_bin" ] || [ "$candidate" -nt "$openclaw_bin" ]; }; then
+      openclaw_bin=$candidate
+    fi
+  done
+fi
+[ -x "${openclaw_bin:-}" ] || { echo "falta el binario openclaw (cargo build o OPENCLAW_BIN)" >&2; exit 1; }
 front=openclaw-test-tls-front
 cleanup() {
   docker rm -f "$front" >/dev/null 2>&1 || true
@@ -122,6 +138,67 @@ header = \"Authorization: Bearer $service\"" https://127.0.0.1:8000/rest/v1/ &&
   esac
 }
 
+# tool <name> <json input>: one tool call through the openclaw binary, with the test's access directory.
+tool() {
+  OPENCLAW_STATE_DIR=$work/openclaw OPENCLAW_CONFIG_PATH=$work/openclaw.json "$openclaw_bin" tools call "$1" --input "$2" 2>&1
+}
+# expect_tool <label> <pattern> <name> <json>: the call succeeds and its output matches the pattern.
+expect_tool() {
+  local out
+  out=$(tool "$3" "$4") || { echo "  $1: falló: $out"; return 1; }
+  grep -Eq "$2" <<<"$out" || { echo "  $1: inesperado: $out"; return 1; }
+  echo "  $1: ok"
+}
+# refuse_tool <label> <name> <json>: the call is refused before reaching the app.
+refuse_tool() {
+  local out
+  if out=$(tool "$2" "$3"); then echo "  $1: aceptado: $out"; return 1; fi
+  echo "  $1: rechazado (${out##*error: })"
+}
+
+# OpenClaw's access to the app: the access file, real work through its tool, refusals, idempotent grant, revoke.
+check_access() {
+  local app=$1 file=$OPENCLAW_ACCESS_DIR/$1.json out id token
+  "$openclaw_apps" grant "$app" || return 1
+  [ "$app" = univer ] && { [ ! -e "$file" ] && echo "  sin API: sin archivo de acceso"; return; }
+  [ "$(stat -c '%a %U' "$file")" = "640 root" ] || { echo "  archivo de acceso: $(stat -c '%a %U' "$file")"; return 1; }
+  echo "  archivo de acceso: 640 root"
+  OPENCLAW_STATE_DIR=$work/openclaw OPENCLAW_CONFIG_PATH=$work/openclaw.json "$openclaw_bin" tools list | grep -qx "$app" ||
+    { echo "  la herramienta $app no aparece"; return 1; }
+  case $app in
+    supabase)
+      expect_tool "SQL /pg/query" 'HTTP 20' supabase '{"method":"POST","path":"/pg/query","body":{"query":"create table if not exists public.openclaw_check (id serial primary key, name text not null); notify pgrst, '"'"'reload schema'"'"';"}}' &&
+      sleep 3 &&
+      expect_tool "REST insertar" 'HTTP 201' supabase '{"method":"POST","path":"/rest/v1/openclaw_check","headers":{"prefer":"return=representation"},"body":{"name":"desde openclaw"}}' &&
+      expect_tool "REST leer" 'desde openclaw' supabase '{"method":"GET","path":"/rest/v1/openclaw_check","query":{"select":"name"}}' &&
+      refuse_tool "ruta fuera de la API" supabase '{"method":"GET","path":"/etc/passwd"}' &&
+      refuse_tool "ruta con .." supabase '{"method":"GET","path":"/rest/v1/../pg/query"}' &&
+      refuse_tool "cabecera no permitida" supabase '{"method":"GET","path":"/rest/v1/","headers":{"authorization":"Bearer x"}}'
+      ;;
+    invoiceninja)
+      out=$(tool invoiceninja '{"method":"POST","path":"/api/v1/clients","body":{"name":"Cliente OpenClaw"}}') ||
+        { echo "  crear cliente: $out"; return 1; }
+      id=$(sed 1d <<<"$out" | jq -r '.data.id')
+      echo "  cliente creado: $id"
+      expect_tool "crear factura" 'HTTP 200' invoiceninja \
+        "{\"method\":\"POST\",\"path\":\"/api/v1/invoices\",\"body\":{\"client_id\":\"$id\",\"line_items\":[{\"product_key\":\"Servicio\",\"quantity\":1,\"cost\":100}]}}" &&
+      expect_tool "listar facturas" "\"client_id\": ?\"$id\"" invoiceninja '{"method":"GET","path":"/api/v1/invoices"}' &&
+      refuse_tool "ruta fuera de la API" invoiceninja '{"method":"GET","path":"/setup"}' &&
+      token=$(env_get invoiceninja OPENCLAW_API_TOKEN) &&
+      "$openclaw_apps" grant invoiceninja >/dev/null &&
+      [ "$(env_get invoiceninja OPENCLAW_API_TOKEN)" = "$token" ] && echo "  grant repetido: mismo token"
+      ;;
+    engram)
+      expect_tool "usuario" 'HTTP 200' engram '{"method":"GET","path":"/api/me"}'
+      ;;
+  esac || return 1
+  "$openclaw_apps" revoke "$app"
+  if [ -e "$file" ] || tool "$app" '{"method":"GET","path":"/api/"}' >/dev/null; then
+    echo "  revoke: el acceso sigue"; return 1
+  fi
+  echo "  revoke: sin acceso"
+}
+
 # ports <app>: public TLS port and the loopback port its containers publish.
 ports() {
   case $1 in
@@ -168,12 +245,14 @@ start_front() {
 "$here/apps/stage.sh" "$OPENCLAW_APPS_TEMPLATES" >/dev/null
 start_front
 openclaw_apps=$here/rootfs/usr/local/sbin/openclaw-apps
+printf '{"tools":{"appsAccessDir":"%s","appsBrokerSocket":"%s"}}\n' "$OPENCLAW_ACCESS_DIR" "$work/broker.sock" \
+  > "$work/openclaw.json"
 failed=()
 for app in "${apps[@]}"; do
   echo "== $app"
   dir=$("$openclaw_apps" init "$app")
   if (cd "$dir" && compose up --detach --build --wait --wait-timeout 1800 --remove-orphans) && check "$app" \
-     && check_exposure "$app"; then
+     && check_exposure "$app" && check_access "$app"; then
     echo "  OK"
   else
     echo "  FALLO"

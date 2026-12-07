@@ -107,6 +107,10 @@ pub struct ToolsConfig {
     pub exec_timeout_secs: u64,
     /// Keep file tools inside the workspace.
     pub confine_to_workspace: bool,
+    /// Where `openclaw-apps` puts the per-app access files (system apps).
+    pub apps_access_dir: PathBuf,
+    /// Unix socket of the root apps broker.
+    pub apps_broker_socket: PathBuf,
 }
 
 impl Default for ToolsConfig {
@@ -115,6 +119,8 @@ impl Default for ToolsConfig {
             deny: Vec::new(),
             exec_timeout_secs: 120,
             confine_to_workspace: true,
+            apps_access_dir: PathBuf::from(crate::apps::DEFAULT_ACCESS_DIR),
+            apps_broker_socket: PathBuf::from(crate::apps::DEFAULT_BROKER_SOCKET),
         }
     }
 }
