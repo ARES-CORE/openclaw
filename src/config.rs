@@ -411,6 +411,9 @@ pub fn write_private(path: &Path, contents: &str) -> Result<()> {
             .open(path)
             .with_context(|| format!("cannot write {}", path.display()))?;
         file.write_all(contents.as_bytes())?;
+        // On disk before anyone can see the name: a power cut must not leave an empty secret file.
+        file.sync_all()
+            .with_context(|| format!("cannot flush {}", path.display()))?;
         restrict_permissions(path, 0o600)
     }
     #[cfg(not(unix))]

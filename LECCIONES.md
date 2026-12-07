@@ -120,3 +120,13 @@
 - **Regla:** con el disco bloqueado, esperar a los nodos de partición que crea el kernel y leer metadatos con
   `blkid -p` (sondeo directo); udev se pone al día al liberar el bloqueo. Toda corrección se vuelve a probar
   de punta a punta.
+
+## 22. Secretos vacíos tras un corte de luz
+- **Error:** el disco instalado arrancó bien la primera vez; en el segundo arranque nginx falló con "cannot load
+  certificate": `cert.pem` y `key.pem` existían con 0 bytes. La VM se apagó de golpe y ext4 solo había
+  guardado los nombres.
+- **Causa raíz:** archivos escritos sin `fsync` y un servicio que decidía "ya existe, no regenerar" mirando solo
+  la existencia del archivo.
+- **Regla:** todo secreto se escribe en temporal, `fsync`, se renombra y se sincroniza el directorio; al
+  arrancar se valida el contenido (el certificado corresponde a la clave), no la existencia. El token del
+  Gateway hace `sync_all` antes de publicarse. La prueba arranca el disco dos veces.
